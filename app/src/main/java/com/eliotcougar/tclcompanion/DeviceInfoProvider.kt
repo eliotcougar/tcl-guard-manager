@@ -7,7 +7,7 @@ import android.os.Build
 internal data class DeviceInfo(
     val tvModel: String,
     val androidVersion: String,
-    val guardVersion: String
+    val protectionPackages: String
 )
 
 internal class DeviceInfoProvider(private val context: Context) {
@@ -17,23 +17,25 @@ internal class DeviceInfoProvider(private val context: Context) {
             model = Build.MODEL
         ),
         androidVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-        guardVersion = guardPackageInfo()?.let(::formatGuardVersion) ?: "Not installed"
+        protectionPackages = PROTECTION_PACKAGES.mapNotNull { (label, packageName) ->
+            packageInfo(packageName)?.let { "$label ${formatVersion(it)}" }
+        }.joinToString("\n").ifBlank { "None detected" }
     )
 
-    private fun guardPackageInfo(): PackageInfo? =
+    private fun packageInfo(packageName: String): PackageInfo? =
         runCatching {
             if (Build.VERSION.SDK_INT >= 33) {
                 context.packageManager.getPackageInfo(
-                    GUARD_PACKAGE,
+                    packageName,
                     android.content.pm.PackageManager.PackageInfoFlags.of(0)
                 )
             } else {
                 @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(GUARD_PACKAGE, 0)
+                context.packageManager.getPackageInfo(packageName, 0)
             }
         }.getOrNull()
 
-    private fun formatGuardVersion(info: PackageInfo): String {
+    private fun formatVersion(info: PackageInfo): String {
         val name = info.versionName?.takeIf(String::isNotBlank) ?: "unknown"
         val code = if (Build.VERSION.SDK_INT >= 28) {
             info.longVersionCode
@@ -45,7 +47,11 @@ internal class DeviceInfoProvider(private val context: Context) {
     }
 
     private companion object {
-        const val GUARD_PACKAGE = "com.tcl.guard"
+        val PROTECTION_PACKAGES = listOf(
+            "TGuard" to TclProtectionProtocol.TGUARD_PACKAGE,
+            "TV Safety Guard" to TclProtectionProtocol.TVWEISHI_PACKAGE,
+            "AppStateController" to TclProtectionProtocol.APP_STATE_CONTROLLER_PACKAGE
+        )
     }
 }
 

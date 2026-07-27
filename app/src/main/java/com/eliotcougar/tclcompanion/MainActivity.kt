@@ -3,6 +3,7 @@ package com.eliotcougar.tclcompanion
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -20,6 +21,7 @@ import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -175,11 +177,15 @@ class MainActivity : Activity() {
         }
         content.addView(lockdownSwitch, matchWidth().withMargins(bottom = 10))
 
-        applyButton = actionButton(getString(R.string.apply_now)) { applyNow() }
-        content.addView(applyButton, matchWidth().withMargins(bottom = 10))
+        buildOemPermissionButton()?.let { button ->
+            content.addView(button, matchWidth().withMargins(bottom = 10))
+        }
 
         verifyButton = actionButton(getString(R.string.verify_now)) { verifyNow() }
-        content.addView(verifyButton, matchWidth().withMargins(bottom = 12))
+        content.addView(verifyButton, matchWidth().withMargins(bottom = 10))
+
+        applyButton = actionButton(getString(R.string.apply_now)) { applyNow() }
+        content.addView(applyButton, matchWidth().withMargins(bottom = 12))
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(16), dp(18), dp(16))
@@ -222,8 +228,8 @@ class MainActivity : Activity() {
         )
         content.addView(
             text(
-                "The manager always protects itself. Whitelist changes are additive: OEM entries are never removed. " +
-                    "A third-party receiver cannot be guaranteed to run before TCL Guard, so persistent settings and continuous repair provide the durable protection.",
+                "The manager always protects itself. OEM policy updates preserve unrelated entries and refuse malformed input. " +
+                    "A third-party receiver cannot be guaranteed to run before TCL system services, so persistent settings and continuous repair provide the durable protection.",
                 15f,
                 Typeface.NORMAL,
                 secondary = true
@@ -256,8 +262,8 @@ class MainActivity : Activity() {
             append(deviceInfo.tvModel)
             append("\nSystem: ")
             append(deviceInfo.androidVersion)
-            append("\nTCL Guard app: ")
-            append(deviceInfo.guardVersion)
+            append("\nTCL protection packages: ")
+            append(deviceInfo.protectionPackages)
         }
         val fullCheckedAt = formatTimestamp(preferences.lastFullVerificationEpochMillis)
         refreshStatusSummary()
@@ -281,19 +287,20 @@ class MainActivity : Activity() {
             !preferences.setupComplete -> "Enabled; use Apply now once to arm it"
             preferences.backgroundAuthorizationPaused ->
                 "Paused until local ADB is authorized again"
-            else -> "Enabled; checking Guard every 15 seconds"
+            else -> "Enabled; checking OEM protection every 15 seconds"
         }
         statusText.text = buildString {
-            append("CURRENT PROTECTION STATE\n")
             append("Latest local ADB cycle: ")
             append(preferences.lastSummary)
+            append("\nOEM architecture: ")
+            append(preferences.lastOemArchitecture)
             append("\nStart early at boot: ")
             append(bootState)
             append("\n15-second monitor: ")
             append(monitorState)
             append("\nLatest cycle: ")
             append(checkedAt)
-            append("\nGuard whitelist repairs: ")
+            append("\nOEM protection repairs: ")
             append(preferences.guardRestorationCount)
             append("\nExisting OEM-protected entries: ")
             append(preferences.oemProtectedPackages.size)
@@ -337,7 +344,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             )
             addHeaderIcon(R.drawable.ic_table_running, "Process running")
-            addHeaderIcon(R.drawable.ic_table_guard, "TCL Guard kill whitelist")
+            addHeaderIcon(R.drawable.ic_table_guard, "OEM process protection")
             addHeaderIcon(R.drawable.ic_table_boot, "Boot permission")
             addHeaderIcon(R.drawable.ic_table_association, "Association permission")
             addHeaderIcon(R.drawable.ic_table_battery, "Battery exemption")
@@ -449,7 +456,7 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     addLegendItem(R.drawable.ic_table_running, "Running")
-                    addLegendItem(R.drawable.ic_table_guard, "Kill whitelist")
+                    addLegendItem(R.drawable.ic_table_guard, "OEM protection")
                     addLegendItem(R.drawable.ic_table_boot, "Boot")
                     addLegendItem(R.drawable.ic_table_association, "Association")
                     addLegendItem(R.drawable.ic_table_battery, "Battery")
@@ -505,7 +512,7 @@ class MainActivity : Activity() {
         append(status.packageName)
         append(". Running: ")
         append(if (status.running == ProtectionState.ACTIVE) "yes" else "no")
-        append(". Kill whitelist: ")
+        append(". OEM process protection: ")
         append(stateDescription(status.killWhitelist))
         append(". Boot: ")
         append(stateDescription(status.bootPermission))
@@ -600,6 +607,22 @@ class MainActivity : Activity() {
         button.isAllCaps = false
         button.minHeight = dp(48)
         button.setPadding(dp(18), 0, dp(18), 0)
+    }
+
+    private fun buildOemPermissionButton(): Button? {
+        val intent = Intent(OEM_PERMISSION_ACTION)
+            .setPackage(TclProtectionProtocol.TGUARD_PACKAGE)
+        if (packageManager.resolveActivity(intent, 0) == null) return null
+        return actionButton("Open TCL permission manager") {
+            runCatching { startActivity(intent) }
+                .onFailure {
+                    Toast.makeText(
+                        this,
+                        "TCL permission manager could not be opened",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+        }
     }
 
     private fun addInitialChecks(listView: ListView, selected: BooleanArray) {
@@ -891,6 +914,8 @@ class MainActivity : Activity() {
         (value * resources.displayMetrics.density).toInt()
 
     private companion object {
+        const val OEM_PERMISSION_ACTION =
+            "com.tcl.guard.action.PermissionManager"
         const val STATUS_COLUMN_DP = 42
         const val VISIBLE_STATUS_REFRESH_MS = 1_000L
     }

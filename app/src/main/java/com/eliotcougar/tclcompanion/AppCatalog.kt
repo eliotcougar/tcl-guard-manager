@@ -103,6 +103,9 @@ class AppCatalog(private val context: Context) {
             packageManager.getApplicationLabel(applicationInfo).toString()
         }.getOrNull().orEmpty().ifBlank { packageName }
 
+    fun versionName(packageName: String): String? =
+        packageInfo(packageName)?.versionName?.takeIf(String::isNotBlank)
+
     private fun packageInfo(packageName: String): PackageInfo? {
         val flags = PackageManager.GET_PERMISSIONS or
             PackageManager.GET_RECEIVERS or

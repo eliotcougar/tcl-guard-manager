@@ -218,6 +218,201 @@ class ProtectionRunnerTest {
         assertEquals(ProtectionState.NOT_APPLICABLE, status.associationPermission)
     }
 
+    @Test
+    fun appliesR75BackgroundProcessProtectionThroughConfigProvider() {
+        val device = ModernPolicyShell()
+        val installed = setOf(
+            COMPANION,
+            TclProtectionProtocol.TGUARD_PACKAGE
+        )
+        val runner = ProtectionRunner(
+            companionPackage = COMPANION,
+            isInstalled = installed::contains,
+            isVpnApp = { false },
+            isAppOpRequested = { _, _ -> false }
+        )
+
+        val report = runner.apply(
+            ProtectionConfig(
+                additionalPackages = emptySet(),
+                manageAlwaysOnVpn = false,
+                alwaysOnVpnPackage = null,
+                vpnLockdown = false
+            ),
+            device::execute
+        )
+
+        assertTrue(report.complete)
+        assertTrue(report.guardAvailable)
+        assertTrue(report.guardChanged)
+        assertTrue("BackgroundProcess" in report.oemArchitecture)
+        assertTrue(
+            report.appStatuses.single().killWhitelist ==
+                ProtectionState.ACTIVE
+        )
+        assertTrue(
+            device.commands.any {
+                it.startsWith("content update --uri ") &&
+                    "BackgroundProcess" in it
+            }
+        )
+        assertTrue("com.oem.protected" in report.observedGuardPackages)
+        assertTrue("\"com.example.blocked\"" in device.backgroundJson)
+        assertFalse(
+            """"backgroundProcessBlackList","value":["$COMPANION""" in
+                device.backgroundJson
+        )
+        assertTrue(COMPANION in device.backgroundJson)
+    }
+
+    @Test
+    fun legacyTvweishiUsesGuardedNumericAutoLaunchOnly() {
+        val allowed = mutableSetOf<String>()
+        val idle = mutableSetOf<String>()
+        val commands = mutableListOf<String>()
+        val installed = setOf(
+            COMPANION,
+            TclProtectionProtocol.TVWEISHI_PACKAGE
+        )
+        val runner = ProtectionRunner(
+            companionPackage = COMPANION,
+            isInstalled = installed::contains,
+            isVpnApp = { false },
+            isAppOpRequested = { _, _ -> false }
+        )
+
+        val report = runner.apply(
+            ProtectionConfig(
+                additionalPackages = emptySet(),
+                manageAlwaysOnVpn = false,
+                alwaysOnVpnPackage = null,
+                vpnLockdown = false
+            )
+        ) { command ->
+            commands += command
+            when {
+                command == GuardProtocol.DUMP_COMMAND ->
+                    ShellResult("No services match", 0)
+                command.startsWith("content query --uri ") ->
+                    ShellResult("No result found.", 0)
+                command == "appops set $COMPANION 28 allow" -> {
+                    allowed += COMPANION
+                    ShellResult("", 0)
+                }
+                command == "appops get $COMPANION 28" ->
+                    ShellResult(
+                        if (COMPANION in allowed) "AUTO_LAUNCH: allow" else "No operations.",
+                        0
+                    )
+                command == "dumpsys deviceidle whitelist +$COMPANION" -> {
+                    idle += COMPANION
+                    ShellResult("", 0)
+                }
+                command == "dumpsys deviceidle whitelist" ->
+                    ShellResult(idle.joinToString(","), 0)
+                command == "settings get secure always_on_vpn_app" ->
+                    ShellResult("null", 0)
+                command == "ps -A" -> ShellResult("", 0)
+                else -> ShellResult("unexpected command: $command", 1)
+            }
+        }
+
+        assertTrue(report.complete)
+        val status = report.appStatuses.single()
+        assertEquals(ProtectionState.NOT_APPLICABLE, status.killWhitelist)
+        assertEquals(ProtectionState.ACTIVE, status.bootPermission)
+        assertEquals(
+            ProtectionState.NOT_APPLICABLE,
+            status.associationPermission
+        )
+        assertTrue(commands.any { it == "appops set $COMPANION 28 allow" })
+        assertTrue(commands.none { "APP_ASSOC_START" in it })
+    }
+
+    @Test
+    fun earlyBootKeepsRetryingUntilKnownLegacyServiceAppears() {
+        val installed = setOf(
+            COMPANION,
+            TclProtectionProtocol.TGUARD_PACKAGE
+        )
+        val runner = ProtectionRunner(
+            companionPackage = COMPANION,
+            isInstalled = installed::contains,
+            isVpnApp = { false },
+            isAppOpRequested = { _, _ -> false },
+            packageVersionName = {
+                if (it == TclProtectionProtocol.TGUARD_PACKAGE) {
+                    "1.01.00_build"
+                } else {
+                    null
+                }
+            }
+        )
+
+        val report = runner.monitorGuard(
+            ProtectionConfig(
+                additionalPackages = emptySet(),
+                manageAlwaysOnVpn = false,
+                alwaysOnVpnPackage = null,
+                vpnLockdown = false
+            )
+        ) { command ->
+            when {
+                command == GuardProtocol.DUMP_COMMAND ->
+                    ShellResult("No services match", 0)
+                command.startsWith("content query --uri ") ->
+                    ShellResult("Error while accessing provider", 0)
+                else -> ShellResult("unexpected command: $command", 1)
+            }
+        }
+
+        assertFalse(report.complete)
+        assertFalse(report.guardAvailable)
+        assertTrue("waiting for" in report.details.single())
+    }
+
+    private class ModernPolicyShell {
+        val commands = mutableListOf<String>()
+        val idlePackages = linkedSetOf<String>()
+        var backgroundJson =
+            """[{"name":"backgroundProcessBlackList","value":["$COMPANION","com.example.blocked"]},{"name":"backgroundProcessIgnoreList","value":["com.oem.protected"]},{"name":"backgroundProcesKillList","value":["$COMPANION"]}]"""
+
+        fun execute(command: String): ShellResult {
+            commands += command
+            return when {
+                command == GuardProtocol.DUMP_COMMAND ->
+                    ShellResult("No services match", 0)
+                command == TclProtectionProtocol.BACKGROUND_PROCESS.queryCommand ->
+                    ShellResult(
+                        "Row: 0 project_id=BackgroundProcess, config_content=$backgroundJson",
+                        0
+                    )
+                command == TclProtectionProtocol.STANDBY_PROCESS.queryCommand ->
+                    ShellResult("No result found.", 0)
+                command.startsWith(
+                    "content update --uri ${TclProtectionProtocol.BACKGROUND_PROCESS.uri} "
+                ) -> {
+                    backgroundJson = command
+                        .substringAfter("config_content:s:'")
+                        .substringBeforeLast("'")
+                    ShellResult("Updated 1 row(s).", 0)
+                }
+                command.startsWith("appops get ") ->
+                    ShellResult("No operations.", 0)
+                command.startsWith("dumpsys deviceidle whitelist +") -> {
+                    idlePackages += command.substringAfter('+')
+                    ShellResult("", 0)
+                }
+                command == "dumpsys deviceidle whitelist" ->
+                    ShellResult(idlePackages.joinToString(","), 0)
+                command == "settings get secure always_on_vpn_app" ->
+                    ShellResult("null", 0)
+                command == "ps -A" -> ShellResult("", 0)
+                else -> ShellResult("unexpected command: $command", 1)
+            }
+        }
+    }
+
     private class FakeShell(
         val guardPackages: LinkedHashSet<String>
     ) {

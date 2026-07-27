@@ -9,7 +9,8 @@ class ProtectionEngine(context: Context) {
         companionPackage = context.packageName,
         isInstalled = catalog::isInstalled,
         isVpnApp = catalog::isVpnApp,
-        isAppOpRequested = catalog::isAppOpRequested
+        isAppOpRequested = catalog::isAppOpRequested,
+        packageVersionName = catalog::versionName
     )
 
     fun apply(config: ProtectionConfig, interactive: Boolean): ProtectionReport =

@@ -1,9 +1,10 @@
 # TCL Guard Manager
 
 TCL Guard Manager is an unofficial Android TV companion for compatible TCL
-televisions. It keeps user-selected apps out of TCL Security Guard's process
-killer, applies relevant background-start permissions, and exposes Android's
-hidden always-on VPN controls in a remote-friendly interface.
+televisions. It keeps user-selected apps out of the OEM process-killing paths
+that can be controlled safely, applies relevant background-start permissions,
+and exposes Android's hidden always-on VPN controls in a remote-friendly
+interface.
 
 The app was created for software such as VPN clients that must remain available
 in the background but may otherwise be unloaded when a TCL TV is low on memory.
@@ -16,20 +17,30 @@ by the user.
 > supported by TCL. Read [Compatibility and limitations](#compatibility-and-limitations)
 > before installing it.
 
+Version **0.3.0** is an experimental compatibility release. It detects
+capabilities at runtime rather than assuming that every `com.tcl.guard` package
+contains the same service.
+
 ## Features
 
-- Adds the manager and selected apps to TCL Guard's in-memory `KillWhiteList`.
-- Preserves every existing OEM whitelist entry and refuses to replace an empty
-  or unparseable whitelist.
+- Supports the legacy TGuard in-memory `KillWhiteList`, TCL's newer
+  `BackgroundProcess` system policy, the older `StandbyProcess` system policy,
+  TV Safety Guard's numeric auto-launch operation, and AppStateController's
+  package-enable path.
+- Preserves unrelated OEM policy data and refuses to write malformed or
+  unparseable configuration.
 - Enables TCL's `APP_AUTO_START` and `APP_ASSOC_START` app-ops only where the
   selected app requests the corresponding behavior.
 - Adds protected apps to Android's device-idle allowlist.
 - Selects an installed `VpnService` as Android's always-on VPN, with optional
   lockdown mode.
-- Offers independent **Start early at boot** and **Monitor TCL Guard every 15
-  seconds** controls. Both are off by default.
-- Shows the detected TV model, Android version, TCL Guard version, repair count,
-  latest cycle time, and per-app protection state.
+- Offers independent **Start early at boot** and **Monitor OEM protection every
+  15 seconds** controls. Both are off by default.
+- Shows the detected TV model, Android version, installed TCL protection
+  packages and versions, detected architecture, repair count, latest cycle
+  time, and per-app protection state.
+- Offers the exported TCL permission manager as a manual fallback when the
+  installed TGuard generation provides it.
 - Provides TV-oriented app and VPN pickers with icons, clear D-pad focus, and
   Left/Right shortcuts to **Cancel** and **Save**.
 
@@ -38,11 +49,11 @@ Application ID: `com.eliotcougar.tclcompanion`
 ## Requirements
 
 - Android 7.0 or newer (API 24+).
-- A compatible TCL Android TV or Google TV with Security Guard installed as
-  `com.tcl.guard`.
+- A compatible TCL Android TV or Google TV. Known package families are
+  `com.tcl.guard`, `com.tcl.tvweishi`, and
+  `com.tcl.appstatecontroller`.
 - Developer options and USB debugging enabled on the TV.
-- TCL firmware that exposes the local ADB endpoint on `127.0.0.1:5555` and the
-  `com.tcl.guard/.memorymanager.TGuardService` dump contract used by the app.
+- TCL firmware that exposes the local ADB endpoint on `127.0.0.1:5555`.
 
 Root access, a Google account, and a continuously connected computer are not
 required. The initial local ADB connection does require one RSA authorization
@@ -66,10 +77,10 @@ The two background controls are independent:
 
 - **Start early at boot** requests direct-boot delivery and runs a protection
   cycle as soon as Android allows it. With continuous monitoring disabled, the
-  service stops after TCL Guard becomes available.
-- **Monitor TCL Guard every 15 seconds** keeps a foreground service active and
-  restores missing Guard whitelist entries. It can start at normal boot without
-  enabling the early direct-boot option.
+  service stops after a supported OEM architecture becomes available.
+- **Monitor OEM protection every 15 seconds** keeps a foreground service active
+  and restores the detected writable OEM policy. It can start at normal boot
+  without enabling the early direct-boot option.
 
 Neither background mode runs until the first successful **Apply now** cycle.
 **Verify current status** is read-only.
@@ -81,7 +92,7 @@ The compact status table reports the most recent full verification:
 | Column | Meaning |
 | --- | --- |
 | Running | A process for the app was present in the latest Apply/Verify snapshot |
-| Guard | Present in TCL Guard's kill whitelist |
+| OEM | Protected by every detected writable OEM process policy |
 | Boot | TCL auto-start app-op is allowed |
 | Association | TCL association-start app-op is allowed |
 | Battery | Present in Android's device-idle allowlist |
@@ -89,7 +100,7 @@ The compact status table reports the most recent full verification:
 
 A green check means active, a red cross means missing, and a gray circle means
 the protection does not apply to that app. The 15-second monitor updates its
-cycle timestamp and Guard repair result, but it intentionally does not refresh
+cycle timestamp and OEM repair result, but it intentionally does not refresh
 the **Running** process snapshot.
 
 ## How it works
@@ -97,22 +108,22 @@ the **Running** process snapshot.
 TCL Guard Manager acts as a constrained ADB client inside the TV:
 
 1. It connects only to ADB at `127.0.0.1:5555`.
-2. It reads the current Guard service dump and parses every `KillWhiteList`
-   entry.
-3. It merges the requested package names into that set and writes the complete
-   additive result through TCL Guard's undocumented `mKillWhiteList` argument.
-4. It verifies the Guard result, applicable TCL app-ops, Android device-idle
-   exemption, and always-on VPN secure settings.
+2. It probes the legacy Guard service and the known TCL configuration-provider
+   modules.
+3. It applies only the feature subset supported by the detected architecture.
+4. It reads the result back before reporting success, then verifies applicable
+   TCL app-ops, Android's device-idle exemption, and always-on VPN settings.
 
 Package names are validated, and the user interface exposes no free-form shell
 input.
 
 The immutable **OEM protected** rows are inferred from the first successfully
-parsed Guard whitelist before mutation. TCL exposes no provenance flag, so the
-manager records pre-existing packages after subtracting its own package and
-every package it has ever managed. Newly observed Guard entries are added to
-this persisted OEM baseline. Deselected user packages remain in managed history
-and therefore cannot later be mistaken for OEM entries.
+parsed legacy whitelist or `BackgroundProcess` ignore list before mutation. TCL
+exposes no provenance flag, so the manager records pre-existing packages after
+subtracting its own package and every package it has ever managed. Newly
+observed protected entries are added to this persisted OEM baseline. Deselected
+user packages remain in managed history and therefore cannot later be mistaken
+for OEM entries.
 
 The direct-boot receiver requests priority `1000` and starts a `specialUse`
 foreground service. Configuration and the generated ADB key are stored in
@@ -121,22 +132,50 @@ across monitoring cycles. If Android revokes the key, background work pauses
 after the first authorization failure instead of repeatedly opening RSA dialogs;
 selecting **Apply now** resumes it.
 
+## Compatibility matrix
+
+| Detected architecture | Persistent process protection | Start permissions | Other supported features |
+| --- | --- | --- | --- |
+| TGuard 1.x with `memorymanager.TGuardService` | Additive, read-merge-write `mKillWhiteList` | Named `APP_AUTO_START` and `APP_ASSOC_START` | Battery and always-on VPN |
+| TGuard 3.x / R75 `BackgroundProcess` | Adds to `backgroundProcessIgnoreList`; removes selected packages from `backgroundProcessBlackList` and `backgroundProcesKillList` | Named TCL app-ops | Battery, always-on VPN, optional Standby policy |
+| TGuard 2.x / `StandbyProcess` | Removes selected packages from standby process and wakelock blacklists; no positive general kill whitelist was found | Named TCL app-ops | Battery and always-on VPN |
+| Modern TGuard without a writable policy row | Not available; shown neutral | Named TCL app-ops when available | Battery and always-on VPN |
+| `com.tcl.tvweishi` | No writable kill whitelist found | Numeric vendor op `28` (`OP_AUTO_LAUNCH`), only after package detection | Battery and always-on VPN |
+| `com.tcl.appstatecontroller` | No exported internal whitelist API | Keeps selected packages enabled and requests experimental enable-list enrollment | Combined with any architecture above |
+
+The `BackgroundProcess` and `StandbyProcess` policies are stored by
+`content://com.tcl.providers.config/`. The manager updates an existing,
+parseable row only, preserves every unknown object and unrelated package, and
+requires a successful read-back. A configuration change can later be replaced
+by a TCL cloud refresh; the optional 15-second monitor repairs it.
+
+Static inspection of the sampled 2.10 firmware found two relevant system
+components: a privileged `tguard` Binder used for one-shot memory reclamation,
+and the power manager's `StandbyProcess` blacklist. The Binder requires
+privileged kill permission and exposes no persistent whitelist, so the manager
+does not call it. Static inspection of the sampled 3.00/R75 firmware found
+`TclBackgroundProcessManagerImpl` in `system_server`; it consumes the
+`BackgroundProcess` ignore, blacklist, and timed-kill lists covered above.
+The inspected samples, component names, and safety rationale are recorded in
+[the architecture research notes](docs/architecture-research.md).
+
 ## Compatibility and limitations
 
 TCL Guard is a privileged, private-persistent system app and can register its
 own priority-1000 boot receivers. Android gives a normal sideloaded app no
 supported way to guarantee that it runs before TCL Guard. TCL Guard Manager
-therefore combines four defenses:
+therefore combines the defenses available on the detected firmware:
 
-1. apply TCL's persistent startup app-ops before reboot;
+1. apply TCL's persistent startup app-ops before reboot where available;
 2. request the earliest public direct-boot delivery;
-3. keep the manager itself in Guard's additive whitelist; and
-4. repair Guard's process-local whitelist when Guard restarts or reloads its
-   configuration.
+3. keep the manager itself in every detected writable OEM process policy; and
+4. repair those policies when a service restarts or cloud configuration
+   replaces them.
 
-The app fails safely when the Guard service is unavailable or its whitelist
-cannot be parsed. It does not attempt to fabricate or replace unknown OEM
-entries.
+The app fails safely when a detected policy row cannot be parsed. It does not
+replace unknown OEM entries. When no persistent process-protection API exists,
+that table cell is neutral while the supported app-op, battery, and VPN subset
+remains usable.
 
 An emulator can validate the interface, boot receiver, foreground service,
 local ADB authorization, and standard Android secure settings. Only a compatible
@@ -211,9 +250,10 @@ Add `-Reboot` to exercise direct boot. The script refuses to reset
 `com.tcl.guard` unless the installed package identifies itself as the debuggable
 fixture, preventing it from running that command against genuine TCL Guard.
 
-A stock Android image cannot implement TCL's private `APP_AUTO_START` and
-`APP_ASSOC_START` app-ops. Those command paths have unit-test coverage but still
-require compatible TCL hardware for end-to-end validation.
+A stock Android image cannot implement TCL's private services, provider rows,
+or app-ops. Those command paths have unit-test coverage but still require
+compatible TCL hardware for end-to-end validation. Version 0.3.0 is
+experimental until each architecture is exercised on representative TVs.
 
 ## Project layout
 

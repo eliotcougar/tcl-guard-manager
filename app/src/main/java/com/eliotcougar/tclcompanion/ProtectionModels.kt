@@ -49,7 +49,8 @@ data class ProtectionReport(
     val details: List<String>,
     val fullVerification: Boolean = false,
     val observedGuardPackages: Set<String> = emptySet(),
-    val appStatuses: List<AppProtectionStatus> = emptyList()
+    val appStatuses: List<AppProtectionStatus> = emptyList(),
+    val oemArchitecture: String = "Not detected"
 ) {
     companion object {
         fun connectionFailure(state: ConnectionState, message: String) = ProtectionReport(

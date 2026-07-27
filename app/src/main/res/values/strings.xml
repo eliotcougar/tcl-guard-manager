@@ -5,7 +5,7 @@
     <string name="notification_title">TCL Guard Manager is active</string>
     <string name="notification_waiting">Waiting to verify protected apps</string>
     <string name="start_at_boot_switch">Start early at boot</string>
-    <string name="monitoring_switch">Monitor TCL Guard every 15 seconds</string>
+    <string name="monitoring_switch">Monitor OEM protection every 15 seconds</string>
     <string name="lockdown_switch">Block connections without the selected VPN (lockdown)</string>
     <string name="apply_now">Apply now</string>
     <string name="verify_now">Verify current status</string>

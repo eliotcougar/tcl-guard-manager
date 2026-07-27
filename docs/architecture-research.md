@@ -1,0 +1,123 @@
+# TCL protection architecture research
+
+This document records the static-analysis basis for the experimental 0.3.0
+compatibility backends. The APKs and firmware were inspected locally; no sample
+was installed or executed.
+
+## Inspected samples
+
+| Component | Version | SHA-256 |
+| --- | --- | --- |
+| `com.tcl.tvweishi` | `4.00.0510` | `9778302BEBF2AE15ED87B329E8BE65885A950051F40C6C126BC946D5170A3CEA` |
+| `com.tcl.guard` | `1.01.00_4c1b457_220407` | `E693CA30D6D50033BE1DBCCD9616E4F8D8C230C8F6E3E0F9697B19DE95198C9A` |
+| `com.tcl.guard` | `2.10.00_c3e2894_260116` | `316E295F5A1ADC3A79593A7F147D8682E606C8E6B6490088B6526BC3B78BC33C` |
+| `com.tcl.guard` | `3.00.00_53c7d82_260311` | `C299484A9D0299B92E8B59CE83F8235433EF6702EAC4F1CD0DF81F89AF318942` |
+| `com.tcl.appstatecontroller` | `1.01.0107` | `B9679F5931DB414807AADC8B49A5F64B4D93B39C42292E9A2686BDCC5DF9219C` |
+
+The 2.10 system components came from firmware `V8-T653T01-LF1V643`; the
+3.00/R75 components came from `V8-R75PT01-LF1V618`.
+
+## TGuard 1.x
+
+The app declares the exported, direct-boot-aware service
+`com.tcl.guard/.memorymanager.TGuardService`. Its dump handler accepts a field
+name and replacement value through a generic reflection setter. The
+`mKillWhiteList` field is a package list.
+
+This API replaces the whole in-memory list. The manager therefore requires a
+successful non-empty read, merges selected packages into the existing set,
+writes the complete set, and reads it back. It never creates a list from an
+empty or malformed dump.
+
+## TGuard 2.10 and T653 firmware
+
+The 2.10 APK retains client code that attempts to bind the action
+`com.tcl.guard.memorymanager.TGuardService`, but the APK does not declare a
+matching service component.
+
+The firmware moves memory-reclamation primitives into a Binder service named
+`tguard`, implemented by `com.android.server.am.TGuardService` in
+`system_server`. It can reclaim memory and kill PIDs, but kill calls require
+`android.permission.KILL_UID`. Its dump interface only controls logging and
+does not expose a persistent ignore or whitelist collection. It is not a safe
+replacement for the 1.x dump API.
+
+The same firmware has a separate standby path:
+
+- `com.android.server.power.StandbyProcessConfigUpdater` reads the
+  `StandbyProcess` module through `android.config.ConfigGrabber`.
+- `TclPowerManagerServiceEx.killBlackListApk()` calls
+  `ActivityManager.forceStopPackage()` when the top package appears in
+  `standbyProcessBlackList`.
+- `standbyWakeLockBlackList` participates in the standby wakelock policy.
+
+There is no positive general kill whitelist in this path. The 0.3.0 backend can
+only remove selected package names from those two blacklists and verify their
+absence.
+
+## TGuard 3.00 and R75 firmware
+
+The 3.00 APK also lacks the legacy memory-manager service. Its exported
+`CleanRubbishService` accepts a per-call ignore list, but invoking it performs a
+one-shot cleanup and does not persist protection.
+
+Both inspected 2.10 and 3.00 APKs export `PermissionShieldActivity` for the
+action `com.tcl.guard.action.PermissionManager`. Version 0.3.0 offers that
+activity as a manual fallback when Android resolves it.
+
+R75 adds
+`com.tcl.backgroundprocessmanager.TclBackgroundProcessManagerImpl` to
+`system_server`. It consumes the `BackgroundProcess` configuration module:
+
+- `backgroundProcessIgnoreList` prevents the background blacklist path;
+- `backgroundProcessBlackList` is force-stopped after an app backgrounds;
+- `backgroundProcesKillList` (the firmware spelling) is checked by a periodic
+  process-kill pass;
+- `topClassNameSkipList` is unrelated and must remain untouched.
+
+`BackgroundProcessConfigUpdater` registers a `ConfigObserver`, so an update to
+`content://com.tcl.providers.config/BackgroundProcess` is reloaded by the
+system service.
+
+The R75 `com.tcl.providers.config.ConfigProvider` is exported and declares no
+read or write permission. Its `update()` method selects the row from the URI's
+last path segment, updates `config_content`, and calls `notifyChange()` on that
+URI. Version 0.3.0 uses the shell `content` client, preserves the complete JSON
+array, adds selected packages to the ignore list, removes only selected
+packages from both kill lists, and requires a read-back before reporting
+success.
+
+## Start-permission families
+
+All inspected `com.tcl.guard` generations use the TCL platform operations
+`APP_AUTO_START` and `APP_ASSOC_START`. They are probed independently and only
+set when an app requests the corresponding behavior or already has an app-op
+record.
+
+The protected `com.tcl.tvweishi` DEX confirms vendor operation
+`OP_AUTO_LAUNCH = 28`. Because numeric app-op mappings are platform-specific,
+0.3.0 uses operation 28 only after detecting that exact package, and verifies
+the result with another `appops get`. No association-start or writable
+kill-whitelist API was found.
+
+## AppStateController
+
+`com.tcl.appstatecontroller` is a package enable/disable policy engine, not a
+process killer. Its service is non-exported and returns no Binder. Its
+package-change receiver adds newly installed/replaced or newly enabled packages
+to an internal enable-list database.
+
+Version 0.3.0 keeps selected packages enabled and, during an explicit Apply,
+issues `pm enable --user 0` as an experimental enrollment request. It verifies
+only Android's enabled state because the private controller database cannot be
+read. It never disables a package to force a state-change broadcast.
+
+## Runtime safety rules
+
+- Detection is endpoint-based; an APK version alone never enables a backend.
+- A malformed provider row blocks policy writes.
+- Unknown JSON objects, keys, and unrelated package entries are preserved.
+- Every provider, whitelist, and app-op write is read back.
+- Unsupported feature cells are neutral rather than permanently failed.
+- `tguard` kill methods and one-shot cleanup services are never invoked.
+- Real-device validation is still required for every vendor architecture.

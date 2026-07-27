@@ -20,8 +20,15 @@
         android:required="false" />
 
     <queries>
+        <package android:name="com.tcl.guard" />
+        <package android:name="com.tcl.tvweishi" />
+        <package android:name="com.tcl.appstatecontroller" />
+        <package android:name="com.tcl.providers.config" />
         <intent>
             <action android:name="android.net.VpnService" />
+        </intent>
+        <intent>
+            <action android:name="com.tcl.guard.action.PermissionManager" />
         </intent>
     </queries>
 
