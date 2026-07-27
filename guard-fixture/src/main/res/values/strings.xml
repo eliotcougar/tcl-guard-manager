@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Fake TCL Guard (QA)</string>
+    <string name="notification_channel_name">Fake Guard service</string>
+    <string name="notification_title">Fake TCL Guard is running</string>
+    <string name="notification_text">Emulator-only KillWhiteList fixture</string>
+    <string name="reset_whitelist">Reset to OEM whitelist</string>
+</resources>
