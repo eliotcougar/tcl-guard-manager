@@ -12,4 +12,5 @@
     <string name="verifying">Verifying…</string>
     <string name="connecting">Connecting…</string>
     <string name="connecting_to_adb">Connecting to local ADB…</string>
+    <string name="last_full_verification">LAST FULL VERIFICATION: %1$s</string>
 </resources>

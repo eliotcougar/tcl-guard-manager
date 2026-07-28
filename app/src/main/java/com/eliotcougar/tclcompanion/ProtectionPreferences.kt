@@ -74,12 +74,6 @@ class ProtectionPreferences(context: Context) {
             preferences.edit().putString(KEY_LAST_SUMMARY, value).apply()
         }
 
-    var lastDetails: String
-        get() = preferences.getString(KEY_LAST_DETAILS, "").orEmpty()
-        private set(value) {
-            preferences.edit().putString(KEY_LAST_DETAILS, value).apply()
-        }
-
     var lastCheckEpochMillis: Long
         get() = preferences.getLong(KEY_LAST_CHECK, 0L)
         private set(value) {
@@ -90,12 +84,6 @@ class ProtectionPreferences(context: Context) {
         get() = preferences.getString(KEY_OEM_ARCHITECTURE, "Not detected").orEmpty()
         private set(value) {
             preferences.edit().putString(KEY_OEM_ARCHITECTURE, value).apply()
-        }
-
-    var lastFullVerificationDetails: String
-        get() = preferences.getString(KEY_LAST_FULL_DETAILS, "").orEmpty()
-        private set(value) {
-            preferences.edit().putString(KEY_LAST_FULL_DETAILS, value).apply()
         }
 
     var lastFullVerificationEpochMillis: Long
@@ -132,7 +120,6 @@ class ProtectionPreferences(context: Context) {
         val checkedAt = System.currentTimeMillis()
         val editor = preferences.edit()
             .putString(KEY_LAST_SUMMARY, report.summary)
-            .putString(KEY_LAST_DETAILS, report.details.joinToString("\n"))
             .putString(KEY_OEM_ARCHITECTURE, report.oemArchitecture)
             .putLong(KEY_LAST_CHECK, checkedAt)
         val classification = GuardEntryClassifier.update(
@@ -152,7 +139,6 @@ class ProtectionPreferences(context: Context) {
         )
         if (report.fullVerification) {
             editor
-                .putString(KEY_LAST_FULL_DETAILS, report.details.joinToString("\n"))
                 .putLong(KEY_LAST_FULL_CHECK, checkedAt)
                 .putString(
                     KEY_LAST_FULL_APP_STATUSES,
@@ -181,10 +167,8 @@ class ProtectionPreferences(context: Context) {
         const val KEY_VPN_PACKAGE = "vpn_package"
         const val KEY_VPN_LOCKDOWN = "vpn_lockdown"
         const val KEY_LAST_SUMMARY = "last_summary"
-        const val KEY_LAST_DETAILS = "last_details"
         const val KEY_LAST_CHECK = "last_check"
         const val KEY_OEM_ARCHITECTURE = "oem_architecture"
-        const val KEY_LAST_FULL_DETAILS = "last_full_details"
         const val KEY_LAST_FULL_CHECK = "last_full_check"
         const val KEY_LAST_FULL_APP_STATUSES = "last_full_app_statuses"
         const val KEY_GUARD_RESTORATIONS = "guard_restorations"

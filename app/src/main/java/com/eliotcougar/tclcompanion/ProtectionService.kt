@@ -1,8 +1,6 @@
 package com.eliotcougar.tclcompanion
 
 import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -28,12 +26,16 @@ class ProtectionService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // MainActivity creates the channel before setup can arm this service. Keep this
+        // boot-critical path free of synchronous system-service work before promotion.
+        startInForeground(buildNotification("", includeOpenIntent = false))
         preferences = ProtectionPreferences(this)
-        createNotificationChannel()
-        startInForeground(buildNotification(preferences.lastSummary))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Reassert foreground state for every explicit start request, including duplicate
+        // LOCKED_BOOT_COMPLETED/BOOT_COMPLETED deliveries on vendor Android builds.
+        startInForeground(buildNotification(preferences.lastSummary))
         val requestedRunOnce = intent?.getBooleanExtra(EXTRA_RUN_ONCE, false) == true
         runOnce = requestedRunOnce && !preferences.monitoringEnabled
         if (!preferences.setupComplete ||
@@ -131,46 +133,37 @@ class ProtectionService : Service() {
         schedule(nextDelay)
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT < 26) return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.notification_channel_name),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "Keeps user-selected apps protected on TCL TVs"
-            setShowBadge(false)
-        }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-    }
-
-    private fun buildNotification(summary: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+    private fun buildNotification(
+        summary: String,
+        includeOpenIntent: Boolean = true
+    ): Notification {
+        val content = summary.ifBlank { getString(R.string.notification_waiting) }
         val builder = if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, CHANNEL_ID)
+            Notification.Builder(this, ProtectionNotificationChannel.ID)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        return builder
+        builder
             .setSmallIcon(R.drawable.ic_shield)
             .setContentTitle(getString(R.string.notification_title))
-            .setContentText(summary.ifBlank { getString(R.string.notification_waiting) })
-            .setStyle(
-                Notification.BigTextStyle().bigText(
-                    summary.ifBlank { getString(R.string.notification_waiting) }
-                )
-            )
-            .setContentIntent(openIntent)
+            .setContentText(content)
+            .setStyle(Notification.BigTextStyle().bigText(content))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .build()
+
+        if (includeOpenIntent) {
+            builder.setContentIntent(
+                PendingIntent.getActivity(
+                    this,
+                    0,
+                    Intent(this, MainActivity::class.java),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            )
+        }
+        return builder.build()
     }
 
     private fun startInForeground(notification: Notification) {
@@ -186,12 +179,10 @@ class ProtectionService : Service() {
     }
 
     private fun updateNotification(summary: String) {
-        getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_ID, buildNotification(summary))
+        startInForeground(buildNotification(summary))
     }
 
     companion object {
-        private const val CHANNEL_ID = "tcl_background_protection"
         private const val NOTIFICATION_ID = 1001
         private const val MONITOR_INTERVAL_MS = 15_000L
         private const val EXTRA_RUN_ONCE = "run_once"

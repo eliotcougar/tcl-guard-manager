@@ -10,8 +10,8 @@ android {
         applicationId = "com.eliotcougar.tclcompanion"
         minSdk = 24
         targetSdk = 37
-        versionCode = 6
-        versionName = "0.3.0"
+        versionCode = 9
+        versionName = "0.3.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -43,5 +43,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303")
+    testImplementation("org.json:json:20260719")
 }

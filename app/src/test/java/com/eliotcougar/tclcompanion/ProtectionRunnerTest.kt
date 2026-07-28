@@ -368,7 +368,156 @@ class ProtectionRunnerTest {
 
         assertFalse(report.complete)
         assertFalse(report.guardAvailable)
-        assertTrue("waiting for" in report.details.single())
+        assertTrue(report.details.any { "waiting for" in it })
+    }
+
+    @Test
+    fun tguardOnePersistsWhitelistAndSelfStartPolicyBeforeReboot() {
+        val device = LegacyPersistentPolicyShell()
+        val installed = setOf(
+            COMPANION,
+            VPN,
+            TclProtectionProtocol.TGUARD_PACKAGE,
+            TclProtectionProtocol.CONFIG_PROVIDER_PACKAGE
+        )
+        val runner = ProtectionRunner(
+            companionPackage = COMPANION,
+            isInstalled = installed::contains,
+            isVpnApp = { it == VPN },
+            isAppOpRequested = { _, _ -> false },
+            packageVersionName = {
+                if (it == TclProtectionProtocol.TGUARD_PACKAGE) "1.01.00"
+                else null
+            }
+        )
+
+        val report = runner.apply(
+            ProtectionConfig(
+                additionalPackages = setOf(VPN),
+                manageAlwaysOnVpn = false,
+                alwaysOnVpnPackage = null,
+                vpnLockdown = false
+            ),
+            device::execute
+        )
+
+        assertTrue(report.complete)
+        assertTrue("persistent" in report.oemArchitecture)
+        assertEquals(
+            linkedSetOf(OEM, COMPANION, VPN),
+            device.guardPackages
+        )
+        assertTrue(COMPANION in device.tguardJson)
+        assertTrue(VPN in device.tguardJson)
+        assertTrue("OneKeyCleanWhiteList" in device.tguardJson)
+        assertTrue(device.appBootSnapshot().isCompanionProtected(COMPANION)!!)
+        assertTrue(device.appBootSnapshot().isCompanionProtected(VPN)!!)
+        assertTrue("\"version\":1" in device.appBootJson)
+        assertTrue("\"subVersion\":1" in device.appBootJson)
+        assertTrue(
+            device.commands.any {
+                it.startsWith(
+                    "content update --uri content://" +
+                        TclProtectionProtocol.LEGACY_CONFIG_AUTHORITY +
+                        "/TGuardMemoryManager"
+                )
+            }
+        )
+        assertTrue(
+            device.commands.any {
+                it.startsWith(
+                    "content update --uri content://" +
+                        TclProtectionProtocol.LEGACY_CONFIG_AUTHORITY +
+                        "/AppBootPolicy"
+                )
+            }
+        )
+    }
+
+    private class LegacyPersistentPolicyShell {
+        val commands = mutableListOf<String>()
+        val guardPackages = linkedSetOf(OEM)
+        val idlePackages = linkedSetOf<String>()
+        var tguardJson =
+            """[{"name":"KillWhiteList","value":["$OEM"]},{"name":"OneKeyCleanWhiteList","value":["com.tcl.launcher"]}]"""
+        var appBootJson =
+            """[{"version":1,"subVersion":0,"serviceStartForegroundWhiteList":{"packageName":["com.tcl.system"],"componentName":[],"actionName":[]},"procWhiteList":{"packageName":["com.tcl.guard"],"componentName":[],"actionName":[]},"unknown":{"preserved":true}}]"""
+
+        fun appBootSnapshot(): TclProtectionProtocol.AppBootPolicySnapshot =
+            TclProtectionProtocol.parseAppBootPolicy(
+                TclProtectionProtocol.LEGACY_CONFIG_AUTHORITY,
+                "Row: 0 project_id=AppBootPolicy, config_content=$appBootJson"
+            )!!
+
+        fun execute(command: String): ShellResult {
+            commands += command
+            val legacyPrefix =
+                "content://${TclProtectionProtocol.LEGACY_CONFIG_AUTHORITY}/"
+            return when {
+                command == GuardProtocol.DUMP_COMMAND -> ShellResult(
+                    guardPackages.joinToString("\n") {
+                        "KillWhiteList: $it"
+                    },
+                    0
+                )
+                command.startsWith(
+                    "${GuardProtocol.DUMP_COMMAND} mKillWhiteList "
+                ) -> {
+                    guardPackages.clear()
+                    command.substringAfter(" mKillWhiteList ")
+                        .split(',')
+                        .filter(String::isNotBlank)
+                        .forEach(guardPackages::add)
+                    ShellResult("", 0)
+                }
+                command ==
+                    TclProtectionProtocol.TGUARD_MEMORY_MANAGER.queryCommand(
+                        TclProtectionProtocol.LEGACY_CONFIG_AUTHORITY
+                    ) -> ShellResult(
+                    "Row: 0 project_id=TGuardMemoryManager, config_content=$tguardJson",
+                    0
+                )
+                command ==
+                    TclProtectionProtocol.appBootPolicyQueryCommand(
+                        TclProtectionProtocol.LEGACY_CONFIG_AUTHORITY
+                    ) -> ShellResult(
+                    "Row: 0 project_id=AppBootPolicy, config_content=$appBootJson",
+                    0
+                )
+                command.startsWith(
+                    "content update --uri ${legacyPrefix}TGuardMemoryManager "
+                ) -> {
+                    tguardJson = boundJson(command)
+                    ShellResult("Updated 1 row(s).", 0)
+                }
+                command.startsWith(
+                    "content update --uri ${legacyPrefix}AppBootPolicy "
+                ) -> {
+                    appBootJson = boundJson(command)
+                    ShellResult("Updated 1 row(s).", 0)
+                }
+                command.startsWith("content query --uri $legacyPrefix") ->
+                    ShellResult("No result found.", 0)
+                command.startsWith("content query --uri ") ->
+                    ShellResult("Could not find provider", 0)
+                command.startsWith("appops get ") ->
+                    ShellResult("No operations.", 0)
+                command.startsWith("dumpsys deviceidle whitelist +") -> {
+                    idlePackages += command.substringAfter('+')
+                    ShellResult("", 0)
+                }
+                command == "dumpsys deviceidle whitelist" ->
+                    ShellResult(idlePackages.joinToString(","), 0)
+                command == "settings get secure always_on_vpn_app" ->
+                    ShellResult("null", 0)
+                command == "ps -A" -> ShellResult("", 0)
+                else -> ShellResult("unexpected command: $command", 1)
+            }
+        }
+
+        private fun boundJson(command: String): String =
+            command.substringAfter("config_content:s:'")
+                .substringBeforeLast("'")
     }
 
     private class ModernPolicyShell {

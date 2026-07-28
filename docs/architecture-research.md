@@ -1,6 +1,6 @@
 # TCL protection architecture research
 
-This document records the static-analysis basis for the experimental 0.3.0
+This document records the static-analysis basis for the experimental 0.3.x
 compatibility backends. The APKs and firmware were inspected locally; no sample
 was installed or executed.
 
@@ -29,6 +29,14 @@ successful non-empty read, merges selected packages into the existing set,
 writes the complete set, and reads it back. It never creates a list from an
 empty or malformed dump.
 
+The Android 11 hardware bugreport also showed TGuard observing
+`content://com.tcl.config.ConfigProvider/TGuardMemoryManager`. TGuard 1.01
+loads the `KillWhiteList` entry from that module synchronously during service
+initialization, before registering its change observer. Version 0.3.2 merges
+the current live whitelist and selected packages into this persistent row,
+then verifies both the row and the live dump endpoint. This removes the need
+for Guard Manager's boot receiver to win a startup race against TGuard.
+
 ## TGuard 2.10 and T653 firmware
 
 The 2.10 APK retains client code that attempts to bind the action
@@ -51,7 +59,7 @@ The same firmware has a separate standby path:
   `standbyProcessBlackList`.
 - `standbyWakeLockBlackList` participates in the standby wakelock policy.
 
-There is no positive general kill whitelist in this path. The 0.3.0 backend can
+There is no positive general kill whitelist in this path. The 0.3.x backend can
 only remove selected package names from those two blacklists and verify their
 absence.
 
@@ -61,9 +69,12 @@ The 3.00 APK also lacks the legacy memory-manager service. Its exported
 `CleanRubbishService` accepts a per-call ignore list, but invoking it performs a
 one-shot cleanup and does not persist protection.
 
-Both inspected 2.10 and 3.00 APKs export `PermissionShieldActivity` for the
-action `com.tcl.guard.action.PermissionManager`. Version 0.3.0 offers that
-activity as a manual fallback when Android resolves it.
+The 1.01 APK maps `com.tcl.guard.action.PermissionManager` directly to a
+single permission page whose default is Camera. Its
+`com.tcl.guard.action.PermissionShield` action opens the permission overview.
+The inspected 2.10 and 3.00 APKs map both actions to their overview activity,
+so the manager prefers `PermissionShield` and retains `PermissionManager` only
+as a compatibility fallback.
 
 R75 adds
 `com.tcl.backgroundprocessmanager.TclBackgroundProcessManagerImpl` to
@@ -82,10 +93,35 @@ system service.
 The R75 `com.tcl.providers.config.ConfigProvider` is exported and declares no
 read or write permission. Its `update()` method selects the row from the URI's
 last path segment, updates `config_content`, and calls `notifyChange()` on that
-URI. Version 0.3.0 uses the shell `content` client, preserves the complete JSON
+URI. Version 0.3.x uses the shell `content` client, preserves the complete JSON
 array, adds selected packages to the ignore list, removes only selected
 packages from both kill lists, and requires a read-back before reporting
 success.
+
+The newer T653 ConfigProvider follows the same last-path-segment update and
+notification contract. Its local/cloud loader replaces module rows only after
+a higher `Version` or `Project_Version`; Guard Manager never modifies either
+version row.
+
+## AppBootPolicy
+
+TCL's framework adds a foreground-service decision that is independent of the
+standard Android `START_FOREGROUND` app-op:
+
+- T653-style firmware allows a background package only when
+  `serviceStartForegroundWhiteList.packageName` contains it.
+- R75-style firmware allows packages by default and denies only entries in
+  `serviceStartForegroundBlackList.packageName`.
+
+Version 0.3.2 detects which key is present, adds Guard Manager to the whitelist
+or removes it from the blacklist, and preserves every other policy field. If a
+`procWhiteList` object exists, Guard Manager is added there as protection for
+firmware using automatic boot management. Unknown or ambiguous schemas are
+left unchanged.
+
+The Android 11 ConfigProvider authority is
+`com.tcl.config.ConfigProvider`; newer samples use
+`com.tcl.providers.config`. Both are probed.
 
 ## Start-permission families
 
@@ -96,7 +132,7 @@ record.
 
 The protected `com.tcl.tvweishi` DEX confirms vendor operation
 `OP_AUTO_LAUNCH = 28`. Because numeric app-op mappings are platform-specific,
-0.3.0 uses operation 28 only after detecting that exact package, and verifies
+0.3.x uses operation 28 only after detecting that exact package, and verifies
 the result with another `appops get`. No association-start or writable
 kill-whitelist API was found.
 
@@ -107,7 +143,7 @@ process killer. Its service is non-exported and returns no Binder. Its
 package-change receiver adds newly installed/replaced or newly enabled packages
 to an internal enable-list database.
 
-Version 0.3.0 keeps selected packages enabled and, during an explicit Apply,
+Version 0.3.x keeps selected packages enabled and, during an explicit Apply,
 issues `pm enable --user 0` as an experimental enrollment request. It verifies
 only Android's enabled state because the private controller database cannot be
 read. It never disables a package to force a state-change broadcast.

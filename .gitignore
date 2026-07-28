@@ -27,6 +27,7 @@ signing.properties
 # Local QA output
 .qa/
 *.hprof
+bugreport-*.zip
 
 # Operating-system metadata
 .DS_Store

@@ -52,6 +52,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ProtectionNotificationChannel.ensureCreated(this)
         preferences = ProtectionPreferences(this)
         setContentView(buildContent())
         requestNotificationPermission()
@@ -267,7 +268,8 @@ class MainActivity : Activity() {
         }
         val fullCheckedAt = formatTimestamp(preferences.lastFullVerificationEpochMillis)
         refreshStatusSummary()
-        verificationTimestampText.text = "LAST FULL VERIFICATION: $fullCheckedAt"
+        verificationTimestampText.text =
+            getString(R.string.last_full_verification, fullCheckedAt)
         renderStatusTable(preferences.lastFullVerificationAppStatuses)
     }
 
@@ -610,9 +612,13 @@ class MainActivity : Activity() {
     }
 
     private fun buildOemPermissionButton(): Button? {
-        val intent = Intent(OEM_PERMISSION_ACTION)
-            .setPackage(TclProtectionProtocol.TGUARD_PACKAGE)
-        if (packageManager.resolveActivity(intent, 0) == null) return null
+        val intent = OEM_PERMISSION_ACTIONS
+            .asSequence()
+            .map {
+                Intent(it).setPackage(TclProtectionProtocol.TGUARD_PACKAGE)
+            }
+            .firstOrNull { packageManager.resolveActivity(it, 0) != null }
+            ?: return null
         return actionButton("Open TCL permission manager") {
             runCatching { startActivity(intent) }
                 .onFailure {
@@ -914,8 +920,10 @@ class MainActivity : Activity() {
         (value * resources.displayMetrics.density).toInt()
 
     private companion object {
-        const val OEM_PERMISSION_ACTION =
+        val OEM_PERMISSION_ACTIONS = listOf(
+            "com.tcl.guard.action.PermissionShield",
             "com.tcl.guard.action.PermissionManager"
+        )
         const val STATUS_COLUMN_DP = 42
         const val VISIBLE_STATUS_REFRESH_MS = 1_000L
     }
