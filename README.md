@@ -21,6 +21,9 @@ Version **0.3.3** is an experimental compatibility release. It detects
 capabilities at runtime rather than assuming that every `com.tcl.guard` package
 contains the same service.
 
+**TV and firmware support:** see the
+[model/firmware compatibility matrix](docs/tcl-tv-firmware-compatibility.md).
+
 ## Features
 
 - Supports the legacy TGuard in-memory `KillWhiteList`, TCL's newer
@@ -110,14 +113,27 @@ the **Running** process snapshot.
 
 ## How it works
 
-TCL Guard Manager acts as a constrained ADB client inside the TV:
+TCL Guard Manager uses two deliberately narrow control paths inside the TV:
 
-1. It connects only to ADB at `127.0.0.1:5555`.
-2. It probes the legacy Guard service, both known TCL configuration-provider
-   authorities, and the relevant policy modules.
-3. It applies only the feature subset supported by the detected architecture.
-4. It reads the result back before reporting success, then verifies applicable
-   TCL app-ops, Android's device-idle exemption, and always-on VPN settings.
+1. **Immediate provider protection.** Once initial setup has succeeded, every
+   Guard Manager process start first attempts a direct `ContentResolver`
+   update of the existing `TGuardMemoryManager` and `AppBootPolicy` rows. The
+   first attempt is synchronous, followed by a short burst through the first
+   2.25 seconds. This path does not wait for ADB and gives direct-boot-capable
+   firmware several chances to load the protected set before its first cleanup
+   pass.
+2. **Capability-driven loopback ADB.** The full cycle connects only to
+   `127.0.0.1:5555`, probes the legacy Guard service, both known TCL provider
+   authorities, and every supported policy module, then applies only the
+   detected subset. The connection is reused by the monitor rather than
+   creating a new RSA session every 15 seconds.
+3. **Read, merge, write, verify.** Provider JSON is never replaced from a
+   template. The manager preserves unknown keys and OEM entries, changes only
+   the selected package membership, updates the existing row, and reads it
+   back. Malformed or ambiguous rows are left unchanged.
+4. **Independent Android/TCL controls.** After process policy, the full cycle
+   verifies applicable TCL start app-ops, Android's device-idle allowlist, and
+   the selected always-on VPN and lockdown secure settings.
 
 Package names are validated, and the user interface exposes no free-form shell
 input.
@@ -130,12 +146,21 @@ observed protected entries are added to this persisted OEM baseline. Deselected
 user packages remain in managed history and therefore cannot later be mistaken
 for OEM entries.
 
-The direct-boot receiver requests priority `1000` and starts a `specialUse`
-foreground service. Configuration and the generated ADB key are stored in
-device-protected app storage. One authenticated loopback connection is reused
-across monitoring cycles. If Android revokes the key, background work pauses
-after the first authorization failure instead of repeatedly opening RSA dialogs;
-selecting **Apply now** resumes it.
+The direct-boot receiver requests priority `1000`. Configuration and the
+generated ADB key live in device-protected app storage. The notification
+channel is created during interactive setup; when the boot service is later
+requested, it calls `startForeground()` before reading preferences or doing
+other synchronous system work, and reasserts foreground state on every
+explicit start and notification refresh.
+
+**Start early at boot** and **Monitor OEM protection every 15 seconds** remain
+separate, opt-in controls. The first requests a one-shot full cycle at locked
+boot; the second keeps the foreground service alive. After its first full
+cycle, monitoring uses the lighter OEM-policy repair path. Connection failures
+back off from 15 seconds to 5 minutes, while a not-yet-available Guard backend
+is retried more aggressively from 2 seconds to 1 minute. An authorization
+failure pauses background work after the first RSA prompt; selecting
+**Apply now** explicitly resumes it.
 
 ## Compatibility matrix
 
@@ -143,6 +168,7 @@ selecting **Apply now** resumes it.
 | --- | --- | --- | --- |
 | TGuard 1.x with `memorymanager.TGuardService` | Persists `TGuardMemoryManager/KillWhiteList`, then verifies the live `mKillWhiteList` | Named app-ops plus Guard Manager self-protection in `AppBootPolicy` | Battery and always-on VPN |
 | TGuard 3.x / R75 `BackgroundProcess` | Adds to `backgroundProcessIgnoreList`; removes selected packages from `backgroundProcessBlackList` and `backgroundProcesKillList` | Named TCL app-ops | Battery, always-on VPN, optional Standby policy |
+| TGuard 3.x / T800 multi-policy | Applies the `BackgroundProcess` and `StandbyProcess` protections and also persists the available `TGuardMemoryManager/KillWhiteList` row as defense-in-depth; no legacy live service is expected | Named TCL app-ops plus blacklist-form `AppBootPolicy` | Battery and always-on VPN |
 | TGuard 2.x / `StandbyProcess` | Removes selected packages from standby process and wakelock blacklists; no positive general kill whitelist was found | Named TCL app-ops | Battery and always-on VPN |
 | Modern TGuard without a writable policy row | Not available; shown neutral | Named TCL app-ops when available | Battery and always-on VPN |
 | `com.tcl.tvweishi` | No writable kill whitelist found | Numeric vendor op `28` (`OP_AUTO_LAUNCH`), only after package detection | Battery and always-on VPN |
@@ -162,6 +188,9 @@ privileged kill permission and exposes no persistent whitelist, so the manager
 does not call it. Static inspection of the sampled 3.00/R75 firmware found
 `TclBackgroundProcessManagerImpl` in `system_server`; it consumes the
 `BackgroundProcess` ignore, blacklist, and timed-kill lists covered above.
+The exact T800T02/0013T02 V157 OTA was also inspected and contains the current
+manager's `TGuardMemoryManager`, `BackgroundProcess`, `StandbyProcess`, and
+blacklist-form `AppBootPolicy` schemas behind a direct-boot modern provider.
 The inspected samples, component names, and safety rationale are recorded in
 [the architecture research notes](docs/architecture-research.md).
 

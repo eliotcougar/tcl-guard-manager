@@ -12,10 +12,13 @@ was installed or executed.
 | `com.tcl.guard` | `1.01.00_4c1b457_220407` | `E693CA30D6D50033BE1DBCCD9616E4F8D8C230C8F6E3E0F9697B19DE95198C9A` |
 | `com.tcl.guard` | `2.10.00_c3e2894_260116` | `316E295F5A1ADC3A79593A7F147D8682E606C8E6B6490088B6526BC3B78BC33C` |
 | `com.tcl.guard` | `3.00.00_53c7d82_260311` | `C299484A9D0299B92E8B59CE83F8235433EF6702EAC4F1CD0DF81F89AF318942` |
+| `com.tcl.guard` | `3.00.00_4973589_260116` | `F9E183B185AFBE23B623B09B87BE039F3FD127E08BAD72CBDE72B68BC224B6E9` |
 | `com.tcl.appstatecontroller` | `1.01.0107` | `B9679F5931DB414807AADC8B49A5F64B4D93B39C42292E9A2686BDCC5DF9219C` |
 
 The 2.10 system components came from firmware `V8-T653T01-LF1V643`; the
-3.00/R75 components came from `V8-R75PT01-LF1V618`.
+3.00/R75 components came from `V8-R75PT01-LF1V618`; and the second 3.00
+sample, provider, framework, system-server extensions, and factory policy came
+from `V8-T800T02-LF1V157`.
 
 ## TGuard 1.x
 
@@ -102,6 +105,51 @@ The newer T653 ConfigProvider follows the same last-path-segment update and
 notification contract. Its local/cloud loader replaces module rows only after
 a higher `Version` or `Project_Version`; Guard Manager never modifies either
 version row.
+
+## T800T02 / 0013T02 V157
+
+The exact public OTA identifies itself as
+`V8-T800T02-LF1V157`, device `G09`, Android 12/API 31, build timestamp
+2026-03-18, and security patch 2025-12-05. The downloaded archive's SHA-256 is
+`FC445491C9A4CB088285ECD112F62196613F6FFDFDB37E8F32519A8A5AC682BE`.
+
+This firmware is not merely an R75 guess. Its extracted components establish
+the complete older, non-APEX TCL policy stack:
+
+- `TGuard.apk` is `3.00.00_4973589_260116`.
+- `ConfigProvider.apk` is version 4.0.0, runs in the `system` process, uses
+  device-protected storage, is direct-boot aware, and exports
+  `com.tcl.providers.config` without a provider read/write permission.
+- `android.config.ConfigGrabber` in `tcl-framework.jar` queries
+  `content://com.tcl.providers.config/<module>` and reads `config_content`.
+  `ConfigObserver` watches the same URI.
+- `BackgroundProcessConfigUpdater` in `tcl-service.jar` consumes
+  `backgroundProcessIgnoreList`, `backgroundProcessBlackList`, and the
+  firmware-spelled `backgroundProcesKillList`. Its
+  `TclBackgroundProcessManagerImpl` calls `forceStopPackage()` from both the
+  background-blacklist and periodic-kill paths.
+- `StandbyProcessConfigUpdater` consumes `standbyProcessBlackList`, which
+  `TclPowerManagerServiceEx` force-stops during standby cleanup.
+- `TclAppBootConfigManager` consumes `AppBootPolicy`. V157's factory row has
+  `procWhiteList` and `serviceStartForegroundBlackList`, exactly the
+  blacklist-form schema supported by the manager.
+
+The factory `tclconfig` data also contains
+`TGuardMemoryManager/KillWhiteList`. That makes the persistent provider row
+writable through the current backend, but static inspection found no V157
+system-server reader for that row and it must not be confused with the TGuard
+1.x live service: V157's TGuard APK does not declare
+`com.tcl.guard/.memorymanager.TGuardService`. Its retained client code and
+per-call cleanup ignore list are not a live-whitelist API. The current manager
+still preserves and updates this row as defense-in-depth, while the confirmed
+V157 enforcement comes from the `BackgroundProcess`, `StandbyProcess`, and
+`AppBootPolicy` consumers above. It deliberately does not invoke the one-shot
+cleanup or privileged `tguard` Binder kill methods.
+
+TGuard's permission UI resolves both `APP_AUTO_START` and `APP_ASSOC_START`,
+so the named app-op backend is also an exact match. This evidence raises V157
+to strong static compatibility; hardware Apply/read-back and cold-boot results
+are still required for Grade A.
 
 ## AppBootPolicy
 
