@@ -10,7 +10,8 @@ class ProtectionEngine(private val context: Context) {
         isInstalled = catalog::isInstalled,
         isVpnApp = catalog::isVpnApp,
         isAppOpRequested = catalog::isAppOpRequested,
-        packageVersionName = catalog::versionName
+        packageVersionName = catalog::versionName,
+        bootReceiverComponents = catalog::bootReceiverComponents
     )
 
     fun apply(

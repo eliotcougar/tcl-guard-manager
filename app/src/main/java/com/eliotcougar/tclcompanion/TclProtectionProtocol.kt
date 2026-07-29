@@ -77,9 +77,14 @@ internal object TclProtectionProtocol {
         fun protectedPackages(): LinkedHashSet<String> =
             spec.ignoreKey?.let(::valuesFor).orEmpty().toCollection(linkedSetOf())
 
-        fun isProtected(packageName: String): Boolean {
+        fun isProtected(
+            packageName: String,
+            requirePositiveProtection: Boolean = true
+        ): Boolean {
             val positivelyProtected =
-                spec.ignoreKey == null || packageName in valuesFor(spec.ignoreKey)
+                !requirePositiveProtection ||
+                    spec.ignoreKey == null ||
+                    packageName in valuesFor(spec.ignoreKey)
             val blocked = spec.blockedKeys.any { packageName in valuesFor(it) }
             return positivelyProtected && !blocked
         }
@@ -368,6 +373,11 @@ internal object TclProtectionProtocol {
                 .containsMatchIn(line)
         }
 
+    fun isUnknownAppOp(output: String): Boolean =
+        UNKNOWN_APP_OP_PATTERNS.any { pattern ->
+            output.contains(pattern, ignoreCase = true)
+        }
+
     private fun shellQuote(value: String): String =
         "'" + value.replace("'", "'\\''") + "'"
 
@@ -388,4 +398,10 @@ internal object TclProtectionProtocol {
     private const val PROCESS_WHITELIST = "procWhiteList"
     private const val PACKAGE_NAMES = "packageName"
     private const val MAX_APP_BOOT_SUB_VERSION = 0x1ff
+    private val UNKNOWN_APP_OP_PATTERNS = listOf(
+        "Unknown operation string",
+        "Unknown operation:",
+        "Unknown app-op",
+        "Unknown app op"
+    )
 }

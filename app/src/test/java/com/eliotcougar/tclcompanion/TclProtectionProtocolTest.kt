@@ -41,6 +41,44 @@ class TclProtectionProtocolTest {
     }
 
     @Test
+    fun v189BackgroundPolicyUsesBlacklistAbsenceAsEffectiveProtection() {
+        val output = """
+            Row: 0 project_id=BackgroundProcess, config_content=[
+              {"name":"backgroundProcessBlackList","value":["com.example.blocked"]},
+              {"name":"backgroundProcessIgnoreList","value":["com.oem.protected"]}
+            ]
+        """.trimIndent().replace("\n", "")
+        val snapshot = TclProtectionProtocol.parseConfig(
+            TclProtectionProtocol.BACKGROUND_PROCESS,
+            output
+        )!!
+
+        assertFalse(snapshot.isProtected("com.example.vpn"))
+        assertTrue(
+            snapshot.isProtected(
+                "com.example.vpn",
+                requirePositiveProtection = false
+            )
+        )
+        assertFalse(
+            snapshot.isProtected(
+                "com.example.blocked",
+                requirePositiveProtection = false
+            )
+        )
+    }
+
+    @Test
+    fun recognizesMissingVendorAppOpsWithoutConfusingNoRecordedOperations() {
+        assertTrue(
+            TclProtectionProtocol.isUnknownAppOp(
+                "Error: Unknown operation string: APP_AUTO_START"
+            )
+        )
+        assertFalse(TclProtectionProtocol.isUnknownAppOp("No operations."))
+    }
+
+    @Test
     fun standbyPolicyOnlyRemovesSelectedPackagesFromVendorBlacklists() {
         val output = """
             Row: 0 project_id=StandbyProcess, config_content=[

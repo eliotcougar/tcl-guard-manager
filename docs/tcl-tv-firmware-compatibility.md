@@ -2,7 +2,7 @@
 
 Research date: **2026-07-29**
 
-Manager baseline: **TCL Guard Manager 0.3.3**
+Manager baseline: **TCL Guard Manager 0.3.4**
 
 ## Scope and important limitations
 
@@ -64,6 +64,7 @@ alone. Detailed reverse-engineering evidence is in
 | Backend detected by the manager | OEM protection that can be applied |
 |---|---|
 | **TGuard 1.x legacy service + `TGuardMemoryManager`** | Read/merge/write persistent kill whitelist, update the live service whitelist, TCL auto-start and association app-ops, and `AppBootPolicy`. This is the most complete path. |
+| **Early R75 / TGuard 1.x hybrid** | Remove apps from the active `BackgroundProcess` and `StandbyProcess` blacklists. The positive background ignore list is written only as defense-in-depth because V189's loader is broken. Enable and verify each app's `BOOT_COMPLETED` receivers; association is unavailable. Dormant TGuard/AppBoot rows are not counted as protection. |
 | **TGuard 3.x / `BackgroundProcess`** | Add apps to `backgroundProcessIgnoreList`, remove them from process kill/blacklists, apply TCL app-ops, and update `AppBootPolicy`. Functionally a complete modern path. |
 | **TGuard 2.x / `StandbyProcess`** | Remove apps from standby process and wakelock blacklists and apply the available start policies. There is no general positive kill whitelist in the inspected architecture. |
 | **Legacy `com.tcl.tvweishi`** | Numeric app-op 28 for auto-launch only. No safe writable kill whitelist or association policy was found. |
@@ -76,11 +77,12 @@ Model lists are grouped by firmware platform and are deliberately marked as
 non-exhaustive. Parenthesized or qualified models are especially likely to
 have another platform in a different size or market.
 
-| Platform / aliases | Known model families (non-exhaustive) | Last public production firmware found | Guard / memory-management evidence | Best-guess TCL Guard Manager status |
+| Platform / aliases | Known model families (non-exhaustive) | Public firmware inspected / last found | Guard / memory-management evidence | Best-guess TCL Guard Manager status |
 |---|---|---|---|---|
 | **T655T01 / 0015T01** | 2026 QM8L, X11L, C8L, RM9L; some QM7L listings must be checked by prefix | [`V8-0015T01-LF1V088`](https://t.me/s/saibaplustcl?before=311), built 2026-05-28, Android 14, 2026-03 patch | New Pentonic 800 branch. Neither the Guard package nor its system policy has been identified from an extracted T655 firmware in this project. | **D — experimental.** Generic VPN/battery features should work. TCL app-ops may work; kill protection must be considered unknown until a provider module is detected on hardware. |
 | **T653T01 / 0012T01** | RM7L, C7L, C6L, X11K, C9K, C8K, C7K, C6K, P8K, T8C, 98C655, 85C655 Pro, 98P745/P755, C745x2, C755, C765, C805, C845x2, C855, C955, X955; QM7/QM8 and QM6L/QM7L regional relatives | [`V8-0012T01-LF1V655`](https://t.me/s/saibaplustcl?before=311), built 2026-06-25, Android 14, 2026-06 patch | V643 was extracted locally. It contains TGuard [`2.10.00_c3e2894_260116`](https://forum.softpedia.com/topic/1233258-televizoare-tcl-8xx-9xx-update-reglaje-probleme-etc/page__st__2988); the same build is independently reported in V637. Memory control lives in the system-server `StandbyProcess` policy, not the APK. No positive general kill whitelist was found. | **B for V643 / C for V655 — strong partial.** Standby and wakelock blacklist removal, TCL start app-ops, boot policy, and generic VPN protections are implemented. A positive kill-whitelist check may remain unavailable. |
 | **T800T02 / 0013T02** | P6L, P7L, T6D, V6C, T6C, C6KS, P7K, P755, C655, C655 Pro, T7B and regional P7xB/C6xB variants | [`V8-0013T02-LF1V157`](https://t.me/s/saibaplustcl?before=295), built 2026-03-18, Android 12, 2025-12 patch ([public package mirror](https://www.mediafire.com/file/upap1476p8y7y9i/V8-T800T02-LF1V157.zip/file)) | The exact V157 OTA was extracted locally. It contains TGuard `3.00.00_4973589_260116`, a direct-boot `com.tcl.providers.config` 4.0.0 provider, and confirmed system-server consumers for `BackgroundProcess`, `StandbyProcess`, and `AppBootPolicy`. Its factory config also contains `TGuardMemoryManager/KillWhiteList`, although no V157 runtime consumer of that legacy row was found. | **B — strong/full static match.** The manager supports all four rows, named auto/association app-ops, boot/foreground policy, and generic VPN protections. Effective kill protection is grounded in the confirmed background/standby hooks; the extra persistent `KillWhiteList` write is defense-in-depth. The old live `memorymanager.TGuardService` is absent. |
+| **R75PT01 early / V189** | P755, C655/C655 Pro, T7B and V6B variants identified with the R75 prefix | [`V8-R75PT01-LF1V189`](https://disk.yandex.ru/d/z4rOuAIkghVjzg), built 2024-06-12, Android 12, 2024-02 patch | The exact V189 recovery image was extracted locally. It has TGuard `1.01.09`, ConfigProvider 3.0.0, and a live system-server `BackgroundProcess` blacklist. Its positive ignore-list loader contains a confirmed DEX bug; the framework has no named TCL start app-ops, the packaged `AppBootPolicy` has no consumer, and old Safety Guard controls auto-launch by toggling boot receiver components. | **B — strong partial, implemented in 0.3.4.** Blacklist removal and component-level boot repair are supported and read back. Association is unavailable. The manager deliberately does not count the broken ignore list or dormant TGuard/AppBoot rows as effective protection. Real-TV retesting remains required. |
 | **R75PT01 / 0008T01** | P8L/P8LS, P7L, P6K, P7K, V6C/V6D, T6C/T6D, C6KS/C6CS, P755, C655/C655 Pro, T7B, U64/U74/U65/U75, QLED780/810; some S551G/Q651G and QM5-family regional projects | [`V8-R75PT01-LF1V618`](https://t.me/s/saibaplustcl?before=311), built 2026-06-05, Android 14, 2026-03 patch | The exact V618 OTA was extracted locally. It contains TGuard `3.00.00_53c7d82_260311`; the durable controller is system-server `TclBackgroundProcessManagerImpl`, backed by the `BackgroundProcess` provider row. | **B — strong/full.** Positive background-process ignore entry, kill/blacklist removal, modern boot policy, TCL start app-ops, and generic protections are implemented. This is the strongest modern match, pending real-TV validation. |
 | **T615T03 / MT9615** | C745x1, C845x1, C955 Japan, C735, C835, C935, C728, C825/R646-family variants | [`V8-T615T03-LF1V620`](https://t.me/tclupdates/271), built 2025-06-13; later `V999` files are test builds and are excluded | Hardware reports from V618 show TGuard `1.01.10`, and Safety Guard exposes legacy launch management. The exact V620 provider/service pair has not been extracted here. | **C — probable full legacy path.** The TGuard 1.x live service and persistent provider are plausible, but must be confirmed by the app's detected architecture and whitelist result. Generic protections and TCL app-ops should still work if the provider differs. |
 | **R51MT02** (Android TV) | C645K and some P725/C725/P728/P737/P745/P815/C635/C645/P638 regional ATV projects | [`V8-R51MT02-LF1V923`](https://forums.whirlpool.net.au/archive/3l10m1rw-4) for the UK branch; V903 has the same date/revision in other markets (November 2024) | Exact V315 from the user's `BeyondTV6/BeyondTV4` TV was extracted. It has TGuard `1.01.00`, exported direct-boot `TGuardService`, persistent `TGuardMemoryManager`, legacy ConfigProvider, and `AppBootPolicy`. V315 also passed real cold-boot testing. | **A on V315; C on later R51MT02 — confirmed/probable full.** This is the reference architecture for the complete legacy implementation. Later branch packages are expected, but not proven, to preserve it. |
@@ -120,13 +122,16 @@ identification method: it ties the model to board/SoC and firmware together
 2. **R75 V618 and T800 V157 are the best-supported modern targets.** Their
    exact public OTAs and system-server policy consumers were inspected. T800
    exposes the richest provider set; it still needs real-TV cold-boot testing.
-3. **T653 is intentionally classified as partial.** The manager can remove
+3. **R75 V189 is a separate early hybrid, not a reduced V618.** Version 0.3.4
+   uses its working blacklist-removal and boot-component controls and leaves
+   nonexistent association permission neutral.
+4. **T653 is intentionally classified as partial.** The manager can remove
    apps from standby blacklists, but the inspected system has no positive
    general kill whitelist comparable to R51 or R75.
-4. **A visible Safety Guard app is not proof of kill protection.** On several
+5. **A visible Safety Guard app is not proof of kill protection.** On several
    branches it is only a UI over start app-ops, while the actual memory policy
    moved into TCL system-server code.
-5. **A green result is stronger than a model-table guess.** The manager probes
+6. **A green result is stronger than a model-table guess.** The manager probes
    both ConfigProvider authorities, validates the JSON schema, writes only a
    read/merge/update result, and verifies it. Unsupported cells should remain
    unavailable or grey rather than being reported as protected.

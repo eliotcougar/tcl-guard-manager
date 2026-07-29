@@ -18,10 +18,12 @@ internal class DirectTclConfigProtection(
     fun apply(config: ProtectionConfig): Result {
         val startedAt = SystemClock.elapsedRealtime()
         val packages = config.managedPackages(companionPackage)
-        val guard = protectTGuard(packages)
+        val configPolicies = CONFIG_SPECS.associate { spec ->
+            spec.module to protectConfig(spec, packages)
+        }
         val appBoot = protectAppBootPolicy(packages)
         val result = Result(
-            guard = guard,
+            configPolicies = configPolicies,
             appBoot = appBoot,
             elapsedMillis = SystemClock.elapsedRealtime() - startedAt
         )
@@ -29,12 +31,12 @@ internal class DirectTclConfigProtection(
         return result
     }
 
-    private fun protectTGuard(packages: Set<String>): ModuleResult {
+    private fun protectConfig(
+        spec: TclProtectionProtocol.ConfigSpec,
+        packages: Set<String>
+    ): ModuleResult {
         for (authority in TclProtectionProtocol.CONFIG_AUTHORITIES) {
-            val snapshot = queryConfig(
-                TclProtectionProtocol.TGUARD_MEMORY_MANAGER,
-                authority
-            ) ?: continue
+            val snapshot = queryConfig(spec, authority) ?: continue
             val changed = snapshot.protect(packages)
             if (changed) {
                 val rows = update(snapshot.uri, snapshot.encoded())
@@ -153,13 +155,17 @@ internal class DirectTclConfigProtection(
         }.getOrDefault(0)
 
     data class Result(
-        val guard: ModuleResult,
+        val configPolicies: Map<String, ModuleResult>,
         val appBoot: ModuleResult,
         val elapsedMillis: Long
     ) {
-        fun logMessage(): String =
-            "Direct protection completed in ${elapsedMillis}ms: " +
-                "TGuard=${guard.description}; AppBootPolicy=${appBoot.description}"
+        fun logMessage(): String {
+            val configs = configPolicies.entries.joinToString("; ") {
+                "${it.key}=${it.value.description}"
+            }
+            return "Direct protection completed in ${elapsedMillis}ms: " +
+                "$configs; AppBootPolicy=${appBoot.description}"
+        }
     }
 
     data class ModuleResult(
@@ -206,6 +212,11 @@ internal class DirectTclConfigProtection(
     private companion object {
         const val TAG = "TclDirectProtection"
         val CONFIG_PROJECTION = arrayOf("project_id", "config_content")
+        val CONFIG_SPECS = listOf(
+            TclProtectionProtocol.TGUARD_MEMORY_MANAGER,
+            TclProtectionProtocol.BACKGROUND_PROCESS,
+            TclProtectionProtocol.STANDBY_PROCESS
+        )
     }
 }
 

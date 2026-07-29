@@ -433,7 +433,7 @@ class MainActivity : Activity() {
         contentDescription = when (state) {
             ProtectionState.ACTIVE -> "Active"
             ProtectionState.INACTIVE -> "Missing"
-            ProtectionState.NOT_APPLICABLE -> "Not requested by app"
+            ProtectionState.NOT_APPLICABLE -> "Not applicable"
         }
         val blank =
             (state == ProtectionState.NOT_APPLICABLE && blankWhenNotApplicable) ||
@@ -473,7 +473,7 @@ class MainActivity : Activity() {
                     addStateLegendItem(R.drawable.ic_status_active, "Active")
                     addStateLegendItem(
                         R.drawable.ic_status_neutral,
-                        "Not requested by app"
+                        "Not applicable"
                     )
                     addStateLegendItem(R.drawable.ic_status_inactive, "Missing")
                 },
@@ -529,7 +529,7 @@ class MainActivity : Activity() {
     private fun stateDescription(state: ProtectionState): String = when (state) {
         ProtectionState.ACTIVE -> "active"
         ProtectionState.INACTIVE -> "missing"
-        ProtectionState.NOT_APPLICABLE -> "not requested"
+        ProtectionState.NOT_APPLICABLE -> "not applicable"
     }
 
     private fun formatTimestamp(epochMillis: Long): String =

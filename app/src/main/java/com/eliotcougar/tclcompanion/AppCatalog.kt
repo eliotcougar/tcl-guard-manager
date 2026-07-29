@@ -1,6 +1,7 @@
 package com.eliotcougar.tclcompanion
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -87,6 +88,41 @@ class AppCatalog(private val context: Context) {
             requestedPermissions = requestedPermissions,
             hasExportedStartableComponent = hasExportedStartableComponent
         )
+    }
+
+    fun bootReceiverComponents(
+        packageName: String,
+        includeDisabled: Boolean
+    ): Set<String>? {
+        if (!GuardProtocol.isValidPackageName(packageName)) return null
+        val flags = if (includeDisabled) {
+            PackageManager.MATCH_DISABLED_COMPONENTS
+        } else {
+            0
+        }
+        return runCatching {
+            val intent = Intent(BootReceiverProtocol.ACTION_BOOT_COMPLETED)
+                .setPackage(packageName)
+            val receivers = if (Build.VERSION.SDK_INT >= 33) {
+                packageManager.queryBroadcastReceivers(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(flags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryBroadcastReceivers(intent, flags)
+            }
+            receivers.mapNotNullTo(linkedSetOf()) { resolveInfo ->
+                resolveInfo.activityInfo?.let { receiver ->
+                    ComponentName(
+                        receiver.packageName,
+                        receiver.name
+                    ).flattenToShortString()
+                }?.takeIf {
+                    BootReceiverProtocol.isValidComponent(packageName, it)
+                }
+            }
+        }.getOrNull()
     }
 
     fun labelFor(packageName: String): String =

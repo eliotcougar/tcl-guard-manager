@@ -17,7 +17,7 @@ by the user.
 > supported by TCL. Read [Compatibility and limitations](#compatibility-and-limitations)
 > before installing it.
 
-Version **0.3.3** is an experimental compatibility release. It detects
+Version **0.3.4** is an experimental compatibility release. It detects
 capabilities at runtime rather than assuming that every `com.tcl.guard` package
 contains the same service.
 
@@ -30,6 +30,9 @@ contains the same service.
   `BackgroundProcess` system policy, the older `StandbyProcess` system policy,
   TV Safety Guard's numeric auto-launch operation, and AppStateController's
   package-enable path.
+- Supports the early R75/V189 hybrid by removing selected apps from its active
+  background and standby blacklists and repairing disabled `BOOT_COMPLETED`
+  receiver components.
 - Persists the TGuard 1.x kill whitelist through both known TCL ConfigProvider
   authorities so TGuard can load protected packages before third-party boot
   receivers run.
@@ -117,11 +120,12 @@ TCL Guard Manager uses two deliberately narrow control paths inside the TV:
 
 1. **Immediate provider protection.** Once initial setup has succeeded, every
    Guard Manager process start first attempts a direct `ContentResolver`
-   update of the existing `TGuardMemoryManager` and `AppBootPolicy` rows. The
-   first attempt is synchronous, followed by a short burst through the first
-   2.25 seconds. This path does not wait for ADB and gives direct-boot-capable
-   firmware several chances to load the protected set before its first cleanup
-   pass.
+   update of the existing `TGuardMemoryManager`, `BackgroundProcess`,
+   `StandbyProcess`, and `AppBootPolicy` rows. Only rows already present on the
+   TV are changed. The first attempt is synchronous, followed by a short burst
+   through the first 2.25 seconds. This path does not wait for ADB and gives
+   direct-boot-capable firmware several chances to load the protected set before
+   its first cleanup pass.
 2. **Capability-driven loopback ADB.** The full cycle connects only to
    `127.0.0.1:5555`, probes the legacy Guard service, both known TCL provider
    authorities, and every supported policy module, then applies only the
@@ -132,8 +136,9 @@ TCL Guard Manager uses two deliberately narrow control paths inside the TV:
    the selected package membership, updates the existing row, and reads it
    back. Malformed or ambiguous rows are left unchanged.
 4. **Independent Android/TCL controls.** After process policy, the full cycle
-   verifies applicable TCL start app-ops, Android's device-idle allowlist, and
-   the selected always-on VPN and lockdown secure settings.
+   verifies applicable TCL start app-ops—or actual `BOOT_COMPLETED` receiver
+   state on early R75—Android's device-idle allowlist, and the selected
+   always-on VPN and lockdown secure settings.
 
 Package names are validated, and the user interface exposes no free-form shell
 input.
@@ -144,7 +149,8 @@ exposes no provenance flag, so the manager records pre-existing packages after
 subtracting its own package and every package it has ever managed. Newly
 observed protected entries are added to this persisted OEM baseline. Deselected
 user packages remain in managed history and therefore cannot later be mistaken
-for OEM entries.
+for OEM entries. The broken V189 ignore list is excluded from this inference,
+so dormant factory data is not presented as active OEM protection.
 
 The direct-boot receiver requests priority `1000`. Configuration and the
 generated ADB key live in device-protected app storage. The notification
@@ -167,6 +173,7 @@ failure pauses background work after the first RSA prompt; selecting
 | Detected architecture | Persistent process protection | Start permissions | Other supported features |
 | --- | --- | --- | --- |
 | TGuard 1.x with `memorymanager.TGuardService` | Persists `TGuardMemoryManager/KillWhiteList`, then verifies the live `mKillWhiteList` | Named app-ops plus Guard Manager self-protection in `AppBootPolicy` | Battery and always-on VPN |
+| Early R75/V189 hybrid | Adds the requested entries to the provider ignore list as defense-in-depth, but determines effective protection from removal from the active `BackgroundProcess` and `StandbyProcess` blacklists | Discovers disabled `BOOT_COMPLETED` receivers with the same package-manager flag used by V189 Safety Guard, enables them through ADB, and verifies their enabled state; association is unavailable | Battery and always-on VPN; dormant TGuard/AppBoot rows are not reported as enforcement |
 | TGuard 3.x / R75 `BackgroundProcess` | Adds to `backgroundProcessIgnoreList`; removes selected packages from `backgroundProcessBlackList` and `backgroundProcesKillList` | Named TCL app-ops | Battery, always-on VPN, optional Standby policy |
 | TGuard 3.x / T800 multi-policy | Applies the `BackgroundProcess` and `StandbyProcess` protections and also persists the available `TGuardMemoryManager/KillWhiteList` row as defense-in-depth; no legacy live service is expected | Named TCL app-ops plus blacklist-form `AppBootPolicy` | Battery and always-on VPN |
 | TGuard 2.x / `StandbyProcess` | Removes selected packages from standby process and wakelock blacklists; no positive general kill whitelist was found | Named TCL app-ops | Battery and always-on VPN |
@@ -180,6 +187,14 @@ The known policies are probed through both
 parseable row only, preserves every unknown object and unrelated package, and
 requires a successful read-back. A configuration change can later be replaced
 by a TCL cloud refresh; the optional 15-second monitor repairs it.
+
+Static inspection of R75 V189 found a distinct hybrid. Its system-server
+background blacklist is live, but a vendor coding error prevents
+`backgroundProcessIgnoreList` from loading. Its framework has neither
+`APP_AUTO_START` nor `APP_ASSOC_START`; its old Safety Guard instead toggles
+`BOOT_COMPLETED` receiver components. Version 0.3.4 therefore verifies
+blacklist absence and receiver state on that signature and treats association
+as unavailable.
 
 Static inspection of the sampled 2.10 firmware found two relevant system
 components: a privileged `tguard` Binder used for one-shot memory reclamation,
@@ -201,7 +216,8 @@ own priority-1000 boot receivers. Android gives a normal sideloaded app no
 supported way to guarantee that it runs before TCL Guard. TCL Guard Manager
 therefore combines the defenses available on the detected firmware:
 
-1. apply TCL's persistent startup app-ops before reboot where available;
+1. apply TCL's persistent startup app-ops where available, or re-enable the
+   app's boot receivers on the early R75 implementation;
 2. persist the TGuard 1.x kill whitelist before reboot where that module exists;
 3. add Guard Manager to TCL's foreground/start policy where supported;
 4. request the earliest public direct-boot delivery;

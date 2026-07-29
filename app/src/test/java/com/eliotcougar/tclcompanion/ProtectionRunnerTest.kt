@@ -266,6 +266,92 @@ class ProtectionRunnerTest {
     }
 
     @Test
+    fun earlyR75UsesBlacklistRemovalAndBootReceiverComponents() {
+        val device = EarlyR75PolicyShell()
+        val installed = setOf(
+            COMPANION,
+            VPN,
+            TclProtectionProtocol.TGUARD_PACKAGE,
+            TclProtectionProtocol.CONFIG_PROVIDER_PACKAGE
+        )
+        val runner = ProtectionRunner(
+            companionPackage = COMPANION,
+            isInstalled = installed::contains,
+            isVpnApp = { it == VPN },
+            isAppOpRequested = { _, _ -> true },
+            packageVersionName = {
+                if (it == TclProtectionProtocol.TGUARD_PACKAGE) {
+                    "1.01.09_11efb92_240320"
+                } else {
+                    null
+                }
+            },
+            bootReceiverComponents = device::bootReceiverComponents
+        )
+
+        val config = ProtectionConfig(
+            additionalPackages = setOf(VPN),
+            manageAlwaysOnVpn = false,
+            alwaysOnVpnPackage = null,
+            vpnLockdown = false
+        )
+        val report = runner.apply(config, device::execute)
+
+        assertTrue(report.complete)
+        assertTrue(report.guardAvailable)
+        assertTrue(report.guardChanged)
+        assertTrue("Early R75" in report.oemArchitecture)
+        assertTrue("boot receivers" in report.oemArchitecture)
+        assertEquals(emptySet<String>(), report.observedGuardPackages)
+        assertFalse(COMPANION in device.backgroundBlackList())
+        assertFalse(VPN in device.backgroundBlackList())
+        assertFalse(COMPANION in device.standbyBlackList())
+        assertFalse(VPN in device.standbyBlackList())
+        assertTrue(
+            device.commands.none {
+                it.startsWith("content update") &&
+                    (
+                        "TGuardMemoryManager" in it ||
+                            "AppBootPolicy" in it
+                        )
+            }
+        )
+        assertTrue(device.commands.none { it.startsWith("appops set ") })
+        assertEquals(
+            device.allBootReceivers.values.flatten().toSet(),
+            device.enabledBootReceivers
+        )
+        report.appStatuses.forEach { status ->
+            assertEquals(ProtectionState.ACTIVE, status.killWhitelist)
+            assertEquals(ProtectionState.ACTIVE, status.bootPermission)
+            assertEquals(
+                ProtectionState.NOT_APPLICABLE,
+                status.associationPermission
+            )
+        }
+
+        device.commands.clear()
+        val verification = runner.verify(config, device::execute)
+
+        assertTrue(verification.complete)
+        verification.appStatuses.forEach { status ->
+            assertEquals(ProtectionState.ACTIVE, status.killWhitelist)
+            assertEquals(ProtectionState.ACTIVE, status.bootPermission)
+            assertEquals(
+                ProtectionState.NOT_APPLICABLE,
+                status.associationPermission
+            )
+        }
+        assertTrue(
+            device.commands.none {
+                it.startsWith("content update ") ||
+                    it.startsWith("pm enable ") ||
+                    it.startsWith("appops set ")
+            }
+        )
+    }
+
+    @Test
     fun legacyTvweishiUsesGuardedNumericAutoLaunchOnly() {
         val allowed = mutableSetOf<String>()
         val idle = mutableSetOf<String>()
@@ -513,6 +599,140 @@ class ProtectionRunnerTest {
                 command == "ps -A" -> ShellResult("", 0)
                 else -> ShellResult("unexpected command: $command", 1)
             }
+        }
+
+        private fun boundJson(command: String): String =
+            command.substringAfter("config_content:s:'")
+                .substringBeforeLast("'")
+    }
+
+    private class EarlyR75PolicyShell {
+        val commands = mutableListOf<String>()
+        val idlePackages = linkedSetOf<String>()
+        val enabledBootReceivers = linkedSetOf<String>()
+        val allBootReceivers = linkedMapOf(
+            COMPANION to setOf("$COMPANION/.BootReceiver"),
+            VPN to setOf("$VPN/com.v2ray.ang.receiver.BootReceiver")
+        )
+        var tguardJson =
+            """[{"name":"KillWhiteList","value":["$OEM"]}]"""
+        var backgroundJson =
+            """[{"name":"backgroundProcessBlackList","value":["$COMPANION","$VPN","com.example.blocked"]},{"name":"backgroundProcessIgnoreList","value":["com.oem.protected"]}]"""
+        var standbyJson =
+            """[{"name":"standbyProcessBlackList","value":["$VPN","com.example.standby"]}]"""
+        var appBootJson =
+            """[{"version":1.4,"assocCtlEnable":false,"serviceStartForegroundWhiteList":{"packageName":["com.tcl.system"]},"procWhiteList":{"packageName":["com.tcl.guard"]}}]"""
+
+        fun bootReceiverComponents(
+            packageName: String,
+            includeDisabled: Boolean
+        ): Set<String> = if (includeDisabled) {
+            allBootReceivers[packageName].orEmpty()
+        } else {
+            allBootReceivers[packageName].orEmpty()
+                .filterTo(linkedSetOf()) { it in enabledBootReceivers }
+        }
+
+        fun backgroundBlackList(): Set<String> =
+            configValues(
+                TclProtectionProtocol.BACKGROUND_PROCESS,
+                backgroundJson,
+                "backgroundProcessBlackList"
+            )
+
+        fun standbyBlackList(): Set<String> =
+            configValues(
+                TclProtectionProtocol.STANDBY_PROCESS,
+                standbyJson,
+                "standbyProcessBlackList"
+            )
+
+        fun execute(command: String): ShellResult {
+            commands += command
+            val modernPrefix =
+                "content://${TclProtectionProtocol.MODERN_CONFIG_AUTHORITY}/"
+            return when {
+                command == GuardProtocol.DUMP_COMMAND ->
+                    ShellResult("No services match", 0)
+                command ==
+                    TclProtectionProtocol.TGUARD_MEMORY_MANAGER.queryCommand ->
+                    ShellResult(
+                        "Row: 0 project_id=TGuardMemoryManager, config_content=$tguardJson",
+                        0
+                    )
+                command ==
+                    TclProtectionProtocol.BACKGROUND_PROCESS.queryCommand ->
+                    ShellResult(
+                        "Row: 0 project_id=BackgroundProcess, config_content=$backgroundJson",
+                        0
+                    )
+                command ==
+                    TclProtectionProtocol.STANDBY_PROCESS.queryCommand ->
+                    ShellResult(
+                        "Row: 0 project_id=StandbyProcess, config_content=$standbyJson",
+                        0
+                    )
+                command ==
+                    TclProtectionProtocol.appBootPolicyQueryCommand(
+                        TclProtectionProtocol.MODERN_CONFIG_AUTHORITY
+                    ) -> ShellResult(
+                    "Row: 0 project_id=AppBootPolicy, config_content=$appBootJson",
+                    0
+                )
+                command.startsWith(
+                    "content update --uri ${modernPrefix}BackgroundProcess "
+                ) -> {
+                    backgroundJson = boundJson(command)
+                    ShellResult("Updated 1 row(s).", 0)
+                }
+                command.startsWith(
+                    "content update --uri ${modernPrefix}StandbyProcess "
+                ) -> {
+                    standbyJson = boundJson(command)
+                    ShellResult("Updated 1 row(s).", 0)
+                }
+                command.startsWith("content query --uri ") ->
+                    ShellResult("Could not find provider", 0)
+                command.startsWith("appops get ") ->
+                    ShellResult(
+                        "Error: Unknown operation string: " +
+                            command.substringAfterLast(' '),
+                        1
+                    )
+                command.startsWith("pm enable --user 0 ") -> {
+                    enabledBootReceivers +=
+                        command.substringAfter("pm enable --user 0 ")
+                    ShellResult("Component enabled", 0)
+                }
+                command.startsWith("dumpsys deviceidle whitelist +") -> {
+                    idlePackages += command.substringAfter('+')
+                    ShellResult("", 0)
+                }
+                command == "dumpsys deviceidle whitelist" ->
+                    ShellResult(idlePackages.joinToString(","), 0)
+                command == "settings get secure always_on_vpn_app" ->
+                    ShellResult("null", 0)
+                command == "ps -A" -> ShellResult("", 0)
+                else -> ShellResult("unexpected command: $command", 1)
+            }
+        }
+
+        private fun configValues(
+            spec: TclProtectionProtocol.ConfigSpec,
+            json: String,
+            key: String
+        ): Set<String> {
+            val snapshot = TclProtectionProtocol.parseConfigContent(
+                spec,
+                TclProtectionProtocol.MODERN_CONFIG_AUTHORITY,
+                json
+            )!!
+            val encoded = snapshot.encoded()
+            val valueStart = encoded.substringAfter("\"name\":\"$key\",\"value\":[")
+                .substringBefore(']')
+            return Regex("\"([^\"]+)\"").findAll(valueStart)
+                .map { it.groupValues[1] }
+                .toSet()
         }
 
         private fun boundJson(command: String): String =

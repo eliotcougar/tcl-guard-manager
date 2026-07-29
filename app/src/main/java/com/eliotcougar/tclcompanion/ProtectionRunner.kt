@@ -5,7 +5,9 @@ internal class ProtectionRunner(
     private val isInstalled: (String) -> Boolean,
     private val isVpnApp: (String) -> Boolean,
     private val isAppOpRequested: (String, String) -> Boolean,
-    private val packageVersionName: (String) -> String? = { null }
+    private val packageVersionName: (String) -> String? = { null },
+    private val bootReceiverComponents: (String, Boolean) -> Set<String>? =
+        { _, _ -> null }
 ) {
     fun apply(
         config: ProtectionConfig,
@@ -33,7 +35,7 @@ internal class ProtectionRunner(
         installedPackages.forEach { packageName ->
             applyBootPermissions(
                 packageName,
-                capabilities.startPermissionMode,
+                capabilities,
                 shell,
                 details,
                 failures
@@ -74,7 +76,7 @@ internal class ProtectionRunner(
             appStatuses = readAppStatuses(
                 installedPackages,
                 guardResult,
-                capabilities.startPermissionMode,
+                capabilities,
                 shell
             ),
             oemArchitecture = capabilities.label
@@ -106,7 +108,7 @@ internal class ProtectionRunner(
         installedPackages.forEach { packageName ->
             verifyBootPermissions(
                 packageName,
-                capabilities.startPermissionMode,
+                capabilities,
                 shell,
                 details,
                 failures
@@ -146,7 +148,7 @@ internal class ProtectionRunner(
             appStatuses = readAppStatuses(
                 installedPackages,
                 guardResult,
-                capabilities.startPermissionMode,
+                capabilities,
                 shell
             ),
             oemArchitecture = capabilities.label
@@ -227,7 +229,8 @@ internal class ProtectionRunner(
             linkedSetOf()
         }
 
-        val configSnapshots = mutableListOf<TclProtectionProtocol.ConfigSnapshot>()
+        val detectedConfigSnapshots =
+            mutableListOf<TclProtectionProtocol.ConfigSnapshot>()
         val malformedModules = mutableSetOf<String>()
         var configProviderReachable = false
         CONFIG_SPECS.forEach { spec ->
@@ -235,7 +238,7 @@ internal class ProtectionRunner(
             configProviderReachable =
                 configProviderReachable || probe.providerReachable
             if (probe.snapshot != null) {
-                configSnapshots += probe.snapshot
+                detectedConfigSnapshots += probe.snapshot
             } else if (probe.malformed) {
                 malformedModules += spec.module
             }
@@ -245,20 +248,55 @@ internal class ProtectionRunner(
             configProviderReachable || appBootProbe.providerReachable
 
         val tguardInstalled = isInstalled(TclProtectionProtocol.TGUARD_PACKAGE)
-        val tguardMajorVersion = packageVersionName(
+        val tguardVersionName = packageVersionName(
             TclProtectionProtocol.TGUARD_PACKAGE
-        )?.substringBefore('.')?.toIntOrNull()
+        )
+        val tguardMajorVersion =
+            tguardVersionName?.substringBefore('.')?.toIntOrNull()
         val tvweishiInstalled = isInstalled(TclProtectionProtocol.TVWEISHI_PACKAGE)
         val appStateController =
             isInstalled(TclProtectionProtocol.APP_STATE_CONTROLLER_PACKAGE)
         val legacyLooksPresent = legacyDump.exitCode == 0 &&
             !legacyDump.output.contains("No services match", ignoreCase = true) &&
             !legacyDump.output.contains("not found", ignoreCase = true)
-        val persistentTguard = configSnapshots.any {
+        val persistentTguard = detectedConfigSnapshots.any {
             it.spec.module == TclProtectionProtocol.TGUARD_MEMORY_MANAGER.module
+        }
+        val backgroundProcess = detectedConfigSnapshots.any {
+            it.spec.module == TclProtectionProtocol.BACKGROUND_PROCESS.module
+        }
+        val namedAppOpAvailability = if (tguardInstalled || legacyLooksPresent) {
+            START_APP_OPS.associateWith { operation ->
+                probeNamedAppOpAvailability(operation, shell)
+            }
+        } else {
+            emptyMap()
+        }
+        val earlyR75 = tguardMajorVersion == 1 &&
+            backgroundProcess &&
+            (
+                namedAppOpAvailability[AppOpRequestClassifier.AUTO_START] ==
+                    AppOpAvailability.UNSUPPORTED ||
+                    tguardVersionName?.startsWith(KNOWN_V189_TGUARD_VERSION) == true
+                )
+        val configSnapshots = if (earlyR75) {
+            detectedConfigSnapshots.filter {
+                it.spec.module in EARLY_R75_ENFORCEABLE_CONFIG_MODULES
+            }
+        } else {
+            detectedConfigSnapshots
+        }
+        val activeMalformedModules = if (earlyR75) {
+            malformedModules.filterTo(mutableSetOf()) {
+                it in EARLY_R75_ENFORCEABLE_CONFIG_MODULES
+            }
+        } else {
+            malformedModules
         }
 
         val label = when {
+            earlyR75 ->
+                "Early R75 / TGuard 1.x (blacklists + boot receivers)"
             legacyPackages.isNotEmpty() && persistentTguard ->
                 "TGuard 1.x legacy + persistent whitelist"
             legacyPackages.isNotEmpty() -> "TGuard 1.x legacy whitelist"
@@ -277,6 +315,7 @@ internal class ProtectionRunner(
             else -> "No supported TCL protection architecture"
         }
         val startPermissionMode = when {
+            earlyR75 -> StartPermissionMode.TCL_BOOT_RECEIVERS
             tguardInstalled || legacyLooksPresent -> StartPermissionMode.TCL_NAMED
             tvweishiInstalled -> StartPermissionMode.TVWEISHI_NUMERIC
             else -> StartPermissionMode.NONE
@@ -286,10 +325,15 @@ internal class ProtectionRunner(
             legacyDump = legacyDump.takeIf { legacyLooksPresent },
             legacyPackages = legacyPackages,
             configSnapshots = configSnapshots,
-            malformedConfigModules = malformedModules,
+            malformedConfigModules = activeMalformedModules,
             appBootPolicy = appBootProbe.snapshot,
             malformedAppBootPolicy = appBootProbe.malformed,
+            appBootPolicyEnforceable = !earlyR75,
+            blacklistOnlyConfigProtection = earlyR75,
             startPermissionMode = startPermissionMode,
+            supportedNamedAppOps = namedAppOpAvailability
+                .filterValues { it != AppOpAvailability.UNSUPPORTED }
+                .keys,
             appStateController = appStateController,
             tguardMajorVersion = tguardMajorVersion,
             configProviderInstalled = isInstalled(
@@ -298,8 +342,21 @@ internal class ProtectionRunner(
             configProviderReachable = configProviderReachable,
             oemDetected = tguardInstalled || tvweishiInstalled ||
                 appStateController || legacyLooksPresent ||
-                configSnapshots.isNotEmpty()
+                detectedConfigSnapshots.isNotEmpty()
         )
+    }
+
+    private fun probeNamedAppOpAvailability(
+        operation: String,
+        shell: (String) -> ShellResult
+    ): AppOpAvailability {
+        val result = shell("appops get $companionPackage $operation")
+        return when {
+            TclProtectionProtocol.isUnknownAppOp(result.output) ->
+                AppOpAvailability.UNSUPPORTED
+            result.exitCode == 0 -> AppOpAvailability.SUPPORTED
+            else -> AppOpAvailability.UNKNOWN
+        }
     }
 
     private fun probeConfig(
@@ -428,8 +485,12 @@ internal class ProtectionRunner(
             results += configProtectionResult(
                 packages = packages,
                 snapshots = capabilities.configSnapshots,
-                observed = observedConfigPackages(capabilities.configSnapshots),
-                changed = false
+                observed = observedConfigPackages(
+                    capabilities.configSnapshots,
+                    capabilities.blacklistOnlyConfigProtection
+                ),
+                changed = false,
+                blacklistOnly = capabilities.blacklistOnlyConfigProtection
             )
         }
         if (capabilities.legacyPackages.isNotEmpty()) {
@@ -544,7 +605,10 @@ internal class ProtectionRunner(
         capabilities: OemCapabilities,
         shell: (String) -> ShellResult
     ): GuardResult {
-        val observed = observedConfigPackages(capabilities.configSnapshots)
+        val observed = observedConfigPackages(
+            capabilities.configSnapshots,
+            capabilities.blacklistOnlyConfigProtection
+        )
         var changed = false
         val verifiedSnapshots =
             mutableListOf<TclProtectionProtocol.ConfigSnapshot>()
@@ -608,7 +672,11 @@ internal class ProtectionRunner(
                 effectivePackages = if (
                     verifiedSnapshots.size == capabilities.configSnapshots.size
                 ) {
-                    effectiveConfigPackages(packages, verifiedSnapshots)
+                    effectiveConfigPackages(
+                        packages,
+                        verifiedSnapshots,
+                        capabilities.blacklistOnlyConfigProtection
+                    )
                 } else {
                     emptySet()
                 }
@@ -618,7 +686,8 @@ internal class ProtectionRunner(
             packages = packages,
             snapshots = verifiedSnapshots,
             observed = observed,
-            changed = changed
+            changed = changed,
+            blacklistOnly = capabilities.blacklistOnlyConfigProtection
         )
     }
 
@@ -626,11 +695,21 @@ internal class ProtectionRunner(
         packages: Set<String>,
         snapshots: List<TclProtectionProtocol.ConfigSnapshot>,
         observed: Set<String>,
-        changed: Boolean
+        changed: Boolean,
+        blacklistOnly: Boolean
     ): GuardResult {
-        val effective = effectiveConfigPackages(packages, snapshots)
+        val effective = effectiveConfigPackages(
+            packages,
+            snapshots,
+            blacklistOnly
+        )
         val missing = packages - effective
         val modules = snapshots.joinToString(" + ") { it.spec.module }
+        val protectionKind = if (blacklistOnly) {
+            "blacklist removal"
+        } else {
+            "process protection"
+        }
         return GuardResult(
             success = missing.isEmpty(),
             available = true,
@@ -638,9 +717,9 @@ internal class ProtectionRunner(
             applicable = true,
             message = if (missing.isEmpty()) {
                 if (changed) {
-                    "TCL $modules process protection restored"
+                    "TCL $modules $protectionKind restored"
                 } else {
-                    "TCL $modules process protection verified"
+                    "TCL $modules $protectionKind verified"
                 }
             } else {
                 "TCL $modules protection is missing: ${missing.joinToString(", ")}"
@@ -655,6 +734,9 @@ internal class ProtectionRunner(
         capabilities: OemCapabilities,
         shell: (String) -> ShellResult
     ): PolicyResult {
+        if (!capabilities.appBootPolicyEnforceable) {
+            return dormantEarlyR75AppBootPolicyResult()
+        }
         if (capabilities.malformedAppBootPolicy) {
             return PolicyResult(
                 success = false,
@@ -737,6 +819,9 @@ internal class ProtectionRunner(
         packages: Set<String>,
         capabilities: OemCapabilities
     ): PolicyResult {
+        if (!capabilities.appBootPolicyEnforceable) {
+            return dormantEarlyR75AppBootPolicyResult()
+        }
         if (capabilities.malformedAppBootPolicy) {
             return PolicyResult(
                 success = false,
@@ -778,6 +863,16 @@ internal class ProtectionRunner(
             message = "No writable TCL AppBootPolicy foreground-service control was detected"
         )
 
+    private fun dormantEarlyR75AppBootPolicyResult(): PolicyResult =
+        PolicyResult(
+            success = true,
+            applicable = false,
+            changed = false,
+            message =
+                "TCL AppBootPolicy is dormant on this early R75 build; " +
+                    "boot receivers are managed directly"
+        )
+
     private fun unsupportedOemResult(
         capabilities: OemCapabilities
     ): GuardResult {
@@ -816,45 +911,71 @@ internal class ProtectionRunner(
     }
 
     private fun observedConfigPackages(
-        snapshots: List<TclProtectionProtocol.ConfigSnapshot>
-    ): Set<String> = snapshots.flatMapTo(linkedSetOf()) {
-        it.protectedPackages()
+        snapshots: List<TclProtectionProtocol.ConfigSnapshot>,
+        blacklistOnly: Boolean
+    ): Set<String> = if (blacklistOnly) {
+        emptySet()
+    } else {
+        snapshots.flatMapTo(linkedSetOf()) {
+            it.protectedPackages()
+        }
     }
 
     private fun effectiveConfigPackages(
         requested: Set<String>,
-        snapshots: List<TclProtectionProtocol.ConfigSnapshot>
+        snapshots: List<TclProtectionProtocol.ConfigSnapshot>,
+        blacklistOnly: Boolean
     ): Set<String> {
         if (snapshots.isEmpty()) return emptySet()
         return requested.filterTo(linkedSetOf()) { packageName ->
-            snapshots.all { it.isProtected(packageName) }
+            snapshots.all {
+                it.isProtected(
+                    packageName,
+                    requirePositiveProtection = !blacklistOnly
+                )
+            }
         }
     }
 
     private fun applyBootPermissions(
         packageName: String,
-        mode: StartPermissionMode,
+        capabilities: OemCapabilities,
         shell: (String) -> ShellResult,
         details: MutableList<String>,
         failures: MutableList<String>
     ) {
-        when (mode) {
+        when (capabilities.startPermissionMode) {
             StartPermissionMode.NONE ->
                 details += "No supported TCL start app-ops on this architecture"
             StartPermissionMode.TVWEISHI_NUMERIC ->
                 applyTvweishiAutoLaunch(packageName, shell, details, failures)
             StartPermissionMode.TCL_NAMED ->
-                applyNamedBootPermissions(packageName, shell, details, failures)
+                applyNamedBootPermissions(
+                    packageName,
+                    capabilities.supportedNamedAppOps,
+                    shell,
+                    details,
+                    failures
+                )
+            StartPermissionMode.TCL_BOOT_RECEIVERS ->
+                applyBootReceiverPermission(
+                    packageName,
+                    shell,
+                    details,
+                    failures
+                )
         }
     }
 
     private fun applyNamedBootPermissions(
         packageName: String,
+        supportedOperations: Set<String>,
         shell: (String) -> ShellResult,
         details: MutableList<String>,
         failures: MutableList<String>
     ) {
         val applicableOperations = START_APP_OPS.filter { operation ->
+            operation in supportedOperations &&
             readNamedAppOpState(packageName, operation, shell) !=
                 ProtectionState.NOT_APPLICABLE
         }
@@ -873,6 +994,67 @@ internal class ProtectionRunner(
             details += "TCL boot and association permissions verified for $packageName"
         } else {
             failures += "Boot permissions not verified for $packageName: ${missing.joinToString(", ")}"
+        }
+    }
+
+    private fun applyBootReceiverPermission(
+        packageName: String,
+        shell: (String) -> ShellResult,
+        details: MutableList<String>,
+        failures: MutableList<String>
+    ) {
+        val allReceivers = bootReceiverComponents(packageName, true)
+        if (allReceivers == null) {
+            failures += "BOOT_COMPLETED receiver discovery failed for $packageName"
+            return
+        }
+        if (allReceivers.isEmpty()) {
+            details += "No BOOT_COMPLETED receiver requested by $packageName"
+            return
+        }
+        val enabledBefore = bootReceiverComponents(packageName, false)
+        if (enabledBefore == null) {
+            failures += "Enabled boot receivers could not be read for $packageName"
+            return
+        }
+        val initiallyMissing = allReceivers - enabledBefore
+        initiallyMissing.forEach { componentName ->
+            val command = BootReceiverProtocol.enableCommand(
+                packageName,
+                componentName
+            )
+            if (command == null) {
+                failures += "Unsafe boot receiver name rejected for $packageName"
+                return@forEach
+            }
+            val result = shell(command)
+            if (result.exitCode != 0) {
+                failures +=
+                    "Boot receiver enable failed for $componentName: " +
+                    brief(result.output)
+            }
+        }
+        val enabledAfter = bootReceiverComponents(packageName, false)
+        val missingAfter = if (enabledAfter == null) {
+            allReceivers
+        } else {
+            allReceivers - enabledAfter
+        }
+        when {
+            enabledAfter == null ->
+                failures += "Boot receivers could not be verified for $packageName"
+            missingAfter.isNotEmpty() ->
+                failures +=
+                    "Boot receivers remain disabled for $packageName: " +
+                    missingAfter.joinToString(", ")
+            initiallyMissing.isNotEmpty() ->
+                details +=
+                    "BOOT_COMPLETED receivers restored for $packageName " +
+                    "(${allReceivers.size})"
+            else ->
+                details +=
+                    "BOOT_COMPLETED receivers verified for $packageName " +
+                    "(${allReceivers.size})"
         }
     }
 
@@ -896,12 +1078,12 @@ internal class ProtectionRunner(
 
     private fun verifyBootPermissions(
         packageName: String,
-        mode: StartPermissionMode,
+        capabilities: OemCapabilities,
         shell: (String) -> ShellResult,
         details: MutableList<String>,
         failures: MutableList<String>
     ) {
-        when (mode) {
+        when (capabilities.startPermissionMode) {
             StartPermissionMode.NONE ->
                 details += "No supported TCL start app-ops on this architecture"
             StartPermissionMode.TVWEISHI_NUMERIC -> {
@@ -914,19 +1096,30 @@ internal class ProtectionRunner(
                 }
             }
             StartPermissionMode.TCL_NAMED ->
-                verifyNamedBootPermissions(packageName, shell, details, failures)
+                verifyNamedBootPermissions(
+                    packageName,
+                    capabilities.supportedNamedAppOps,
+                    shell,
+                    details,
+                    failures
+                )
+            StartPermissionMode.TCL_BOOT_RECEIVERS ->
+                verifyBootReceiverPermission(packageName, details, failures)
         }
     }
 
     private fun verifyNamedBootPermissions(
         packageName: String,
+        supportedOperations: Set<String>,
         shell: (String) -> ShellResult,
         details: MutableList<String>,
         failures: MutableList<String>
     ) {
-        val states = START_APP_OPS.associateWith { operation ->
-            readNamedAppOpState(packageName, operation, shell)
-        }
+        val states = START_APP_OPS
+            .filter { it in supportedOperations }
+            .associateWith { operation ->
+                readNamedAppOpState(packageName, operation, shell)
+            }
         val applicable = states.filterValues {
             it != ProtectionState.NOT_APPLICABLE
         }
@@ -940,6 +1133,21 @@ internal class ProtectionRunner(
         } else {
             failures +=
                 "Boot permissions are not active for $packageName: ${missing.joinToString(", ")}"
+        }
+    }
+
+    private fun verifyBootReceiverPermission(
+        packageName: String,
+        details: MutableList<String>,
+        failures: MutableList<String>
+    ) {
+        when (readBootReceiverState(packageName)) {
+            ProtectionState.ACTIVE ->
+                details += "BOOT_COMPLETED receivers are active for $packageName"
+            ProtectionState.NOT_APPLICABLE ->
+                details += "No BOOT_COMPLETED receiver requested by $packageName"
+            ProtectionState.INACTIVE ->
+                failures += "BOOT_COMPLETED receivers are not active for $packageName"
         }
     }
 
@@ -1132,31 +1340,45 @@ internal class ProtectionRunner(
     private fun readAppStatuses(
         packages: Set<String>,
         guardResult: GuardResult,
-        startPermissionMode: StartPermissionMode,
+        capabilities: OemCapabilities,
         shell: (String) -> ShellResult
     ): List<AppProtectionStatus> {
         val processDump = shell("ps -A")
         val batteryDump = shell("dumpsys deviceidle whitelist")
         val currentVpn = shell("settings get secure always_on_vpn_app")
         return packages.sorted().map { packageName ->
-            val bootState = when (startPermissionMode) {
+            val bootState = when (capabilities.startPermissionMode) {
                 StartPermissionMode.NONE -> ProtectionState.NOT_APPLICABLE
                 StartPermissionMode.TVWEISHI_NUMERIC ->
                     readTvweishiAutoLaunchState(packageName, shell)
-                StartPermissionMode.TCL_NAMED ->
+                StartPermissionMode.TCL_NAMED -> if (
+                    AppOpRequestClassifier.AUTO_START in
+                    capabilities.supportedNamedAppOps
+                ) {
                     readNamedAppOpState(
                         packageName,
                         AppOpRequestClassifier.AUTO_START,
                         shell
                     )
+                } else {
+                    ProtectionState.NOT_APPLICABLE
+                }
+                StartPermissionMode.TCL_BOOT_RECEIVERS ->
+                    readBootReceiverState(packageName)
             }
-            val associationState = when (startPermissionMode) {
-                StartPermissionMode.TCL_NAMED ->
+            val associationState = when (capabilities.startPermissionMode) {
+                StartPermissionMode.TCL_NAMED -> if (
+                    AppOpRequestClassifier.ASSOCIATION_START in
+                    capabilities.supportedNamedAppOps
+                ) {
                     readNamedAppOpState(
                         packageName,
                         AppOpRequestClassifier.ASSOCIATION_START,
                         shell
                     )
+                } else {
+                    ProtectionState.NOT_APPLICABLE
+                }
                 else -> ProtectionState.NOT_APPLICABLE
             }
             AppProtectionStatus(
@@ -1189,6 +1411,15 @@ internal class ProtectionRunner(
                 }
             )
         }
+    }
+
+    private fun readBootReceiverState(packageName: String): ProtectionState {
+        val allReceivers = bootReceiverComponents(packageName, true)
+            ?: return ProtectionState.INACTIVE
+        if (allReceivers.isEmpty()) return ProtectionState.NOT_APPLICABLE
+        val enabledReceivers = bootReceiverComponents(packageName, false)
+            ?: return ProtectionState.INACTIVE
+        return state(enabledReceivers.containsAll(allReceivers))
     }
 
     private fun readNamedAppOpState(
@@ -1248,8 +1479,15 @@ internal class ProtectionRunner(
 
     private enum class StartPermissionMode {
         TCL_NAMED,
+        TCL_BOOT_RECEIVERS,
         TVWEISHI_NUMERIC,
         NONE
+    }
+
+    private enum class AppOpAvailability {
+        SUPPORTED,
+        UNSUPPORTED,
+        UNKNOWN
     }
 
     private data class OemCapabilities(
@@ -1260,7 +1498,10 @@ internal class ProtectionRunner(
         val malformedConfigModules: Set<String>,
         val appBootPolicy: TclProtectionProtocol.AppBootPolicySnapshot?,
         val malformedAppBootPolicy: Boolean,
+        val appBootPolicyEnforceable: Boolean,
+        val blacklistOnlyConfigProtection: Boolean,
         val startPermissionMode: StartPermissionMode,
+        val supportedNamedAppOps: Set<String>,
         val appStateController: Boolean,
         val tguardMajorVersion: Int? = null,
         val configProviderInstalled: Boolean = false,
@@ -1307,5 +1548,10 @@ internal class ProtectionRunner(
             TclProtectionProtocol.BACKGROUND_PROCESS,
             TclProtectionProtocol.STANDBY_PROCESS
         )
+        val EARLY_R75_ENFORCEABLE_CONFIG_MODULES = setOf(
+            TclProtectionProtocol.BACKGROUND_PROCESS.module,
+            TclProtectionProtocol.STANDBY_PROCESS.module
+        )
+        const val KNOWN_V189_TGUARD_VERSION = "1.01.09"
     }
 }

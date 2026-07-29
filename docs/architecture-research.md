@@ -10,15 +10,17 @@ was installed or executed.
 | --- | --- | --- |
 | `com.tcl.tvweishi` | `4.00.0510` | `9778302BEBF2AE15ED87B329E8BE65885A950051F40C6C126BC946D5170A3CEA` |
 | `com.tcl.guard` | `1.01.00_4c1b457_220407` | `E693CA30D6D50033BE1DBCCD9616E4F8D8C230C8F6E3E0F9697B19DE95198C9A` |
+| `com.tcl.guard` | `1.01.09_11efb92_240320` | `5C5FB62BAF8341FFE5CE6A429F0E1099D4113B9C983EBD619AE7ECA48A2AED3C` |
 | `com.tcl.guard` | `2.10.00_c3e2894_260116` | `316E295F5A1ADC3A79593A7F147D8682E606C8E6B6490088B6526BC3B78BC33C` |
 | `com.tcl.guard` | `3.00.00_53c7d82_260311` | `C299484A9D0299B92E8B59CE83F8235433EF6702EAC4F1CD0DF81F89AF318942` |
 | `com.tcl.guard` | `3.00.00_4973589_260116` | `F9E183B185AFBE23B623B09B87BE039F3FD127E08BAD72CBDE72B68BC224B6E9` |
 | `com.tcl.appstatecontroller` | `1.01.0107` | `B9679F5931DB414807AADC8B49A5F64B4D93B39C42292E9A2686BDCC5DF9219C` |
 
-The 2.10 system components came from firmware `V8-T653T01-LF1V643`; the
-3.00/R75 components came from `V8-R75PT01-LF1V618`; and the second 3.00
-sample, provider, framework, system-server extensions, and factory policy came
-from `V8-T800T02-LF1V157`.
+The 1.01.09 hybrid components came from `V8-R75PT01-LF1V189`; the 2.10
+system components came from firmware `V8-T653T01-LF1V643`; the 3.00/R75
+components came from `V8-R75PT01-LF1V618`; and the second 3.00 sample,
+provider, framework, system-server extensions, and factory policy came from
+`V8-T800T02-LF1V157`.
 
 ## TGuard 1.x
 
@@ -106,6 +108,45 @@ notification contract. Its local/cloud loader replaces module rows only after
 a higher `Version` or `Project_Version`; Guard Manager never modifies either
 version row.
 
+## Early R75 V189 hybrid
+
+The exact recovery package `V8-R75PT01-LF1V189` identifies device `G10`,
+Android 12/API 31, build timestamp 2024-06-12, and security patch 2024-02-05.
+Its archive SHA-256 is
+`191AA30B01CAFBD2E9A3F98AAE0B0244AFF319E346D9D2040E8BA6F90F30FE9C`.
+
+V189 combines TGuard `1.01.09` with a newer system-server background policy,
+but it does not implement either complete architecture:
+
+- TGuard does not declare the old `memorymanager.TGuardService`; no runtime
+  consumer of the factory `TGuardMemoryManager/KillWhiteList` row was found.
+- `TclBackgroundProcessManagerImpl` is active and consumes
+  `BackgroundProcess`. It force-stops packages in
+  `backgroundProcessBlackList` after they background.
+- `BackgroundProcessConfigUpdater` loads the blacklist correctly, but its
+  ignore-list branch allocates a new list and then mistakenly calls `add()` on
+  the original `Collections.emptyList()`. The first factory ignore entry throws
+  `UnsupportedOperationException`, so `backgroundProcessIgnoreList` is never
+  installed. This was checked in both decompiled source and DEX bytecode.
+- `StandbyProcess` contains a blacklist and remains suitable for selected-name
+  removal.
+- The framework's `AppOpsManager` contains the standard 116 Android 12
+  operations and no `APP_AUTO_START` or `APP_ASSOC_START`.
+- Safety Guard's older auto-launch utility queries
+  `BOOT_COMPLETED` receivers with `MATCH_DISABLED_COMPONENTS` (`512`) and
+  enables or disables each component with
+  `PackageManager.setComponentEnabledSetting()`.
+- A whitelist-form `AppBootPolicy` 1.4 row is present, but no framework or
+  system-server consumer was found.
+
+Version 0.3.4 recognizes this combined signature. It keeps writing the positive
+ignore entry as harmless defense-in-depth, but reports kill protection from
+verified absence in the active background and standby blacklists. It excludes
+the stale TGuard row from effective status, treats AppBootPolicy as dormant,
+discovers the same disabled boot receivers as Safety Guard, enables them through
+loopback ADB, and verifies their actual enabled state. Association is reported
+as not applicable.
+
 ## T800T02 / 0013T02 V157
 
 The exact public OTA identifies itself as
@@ -165,7 +206,8 @@ Version 0.3.2 detects which key is present, adds Guard Manager to the whitelist
 or removes it from the blacklist, and preserves every other policy field. If a
 `procWhiteList` object exists, Guard Manager is added there as protection for
 firmware using automatic boot management. Unknown or ambiguous schemas are
-left unchanged.
+left unchanged. V189 is explicitly excluded from effective AppBootPolicy
+reporting because that firmware contains the row but no consumer.
 
 The Android 11 ConfigProvider authority is
 `com.tcl.config.ConfigProvider`; newer samples use
@@ -173,10 +215,11 @@ The Android 11 ConfigProvider authority is
 
 ## Start-permission families
 
-All inspected `com.tcl.guard` generations use the TCL platform operations
+The later inspected `com.tcl.guard` generations use the TCL platform operations
 `APP_AUTO_START` and `APP_ASSOC_START`. They are probed independently and only
 set when an app requests the corresponding behavior or already has an app-op
-record.
+record. V189 is the exception: neither operation exists, so 0.3.4 uses its
+component-level `BOOT_COMPLETED` mechanism and leaves association unavailable.
 
 The protected `com.tcl.tvweishi` DEX confirms vendor operation
 `OP_AUTO_LAUNCH = 28`. Because numeric app-op mappings are platform-specific,
@@ -198,7 +241,8 @@ read. It never disables a package to force a state-change broadcast.
 
 ## Runtime safety rules
 
-- Detection is endpoint-based; an APK version alone never enables a backend.
+- Detection is primarily endpoint-based. A known APK version is used only as a
+  fallback inside the matching early-R75 provider architecture.
 - A malformed provider row blocks policy writes.
 - Unknown JSON objects, keys, and unrelated package entries are preserved.
 - Every provider, whitelist, and app-op write is read back.
