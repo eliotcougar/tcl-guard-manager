@@ -2,7 +2,7 @@
 
 Research date: **2026-07-29**
 
-Manager baseline: **TCL Guard Manager 0.3.4**
+Manager baseline: **TCL Guard Manager 0.3.5** (updated behavior, original firmware research dates)
 
 ## Scope and important limitations
 
@@ -68,7 +68,7 @@ alone. Detailed reverse-engineering evidence is in
 | **TGuard 3.x / `BackgroundProcess`** | Add apps to `backgroundProcessIgnoreList`, remove them from process kill/blacklists, apply TCL app-ops, and update `AppBootPolicy`. Functionally a complete modern path. |
 | **TGuard 2.x / `StandbyProcess`** | Remove apps from standby process and wakelock blacklists and apply the available start policies. There is no general positive kill whitelist in the inspected architecture. |
 | **Legacy `com.tcl.tvweishi`** | Numeric app-op 28 for auto-launch only. No safe writable kill whitelist or association policy was found. |
-| **`com.tcl.appstatecontroller`** | Keep a selected package enabled and request experimental enrollment only. It is not a kill whitelist. |
+| **`com.tcl.appstatecontroller`** | Re-enable disabled packages and verify their state. The private enable list cannot be verified. |
 | **Unknown or no TCL backend** | Generic always-on VPN, lockdown, battery exemption, boot receiver/service, and status reporting only. |
 
 ## Model and firmware matrix

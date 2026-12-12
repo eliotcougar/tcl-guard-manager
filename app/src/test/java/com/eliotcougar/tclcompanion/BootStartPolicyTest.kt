@@ -18,6 +18,21 @@ class BootStartPolicyTest {
     }
 
     @Test
+    fun optedOutAndAuthorizationPausedBootEventsDoNoWork() {
+        val stopped = BootStartDecision(shouldStart = false, runOnce = false)
+        BootEvent.entries.forEach { event ->
+            assertEquals(stopped, decision(event, startEarly = false, monitor = false))
+            assertEquals(stopped, BootStartPolicy.decide(
+                event = event,
+                setupComplete = true,
+                startEarlyAtBoot = true,
+                monitorContinuously = true,
+                authorizationPaused = true
+            ))
+        }
+    }
+
+    @Test
     fun earlyBootOnlyRunsOnceAtLockedBoot() {
         assertEquals(
             BootStartDecision(shouldStart = true, runOnce = true),

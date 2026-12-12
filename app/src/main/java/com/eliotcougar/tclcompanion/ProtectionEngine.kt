@@ -2,7 +2,8 @@ package com.eliotcougar.tclcompanion
 
 import android.content.Context
 
-class ProtectionEngine(private val context: Context) {
+class ProtectionEngine(context: Context) {
+    private val direct = DirectTclConfigProtection(context)
     private val catalog = AppCatalog(context)
     private val localAdb = LocalAdbClient(context)
     private val runner = ProtectionRunner(
@@ -18,14 +19,11 @@ class ProtectionEngine(private val context: Context) {
         config: ProtectionConfig,
         interactive: Boolean
     ): ProtectionReport {
-        EarlyProtectionBurst.start(
-            context = context,
-            config = config,
-            synchronousFirstAttempt = true
-        )
+        val repaired = (interactive || !EarlyProtectionBurst.isBootBurstActive(config)) &&
+            direct.apply(config).changed
         return localAdb.execute(interactive) { shell ->
             runner.apply(config, shell)
-        }
+        }.withDirectRepair(repaired)
     }
 
     fun verify(config: ProtectionConfig, interactive: Boolean): ProtectionReport =
@@ -34,9 +32,12 @@ class ProtectionEngine(private val context: Context) {
         }
 
     fun monitorGuard(config: ProtectionConfig): ProtectionReport {
-        DirectTclConfigProtection(context).apply(config)
+        val result = direct.apply(config)
         return localAdb.execute(interactive = false) { shell ->
-            runner.monitorGuard(config, shell)
-        }
+            runner.monitorGuard(config, result.verifiedPolicies(), shell)
+        }.withDirectRepair(result.changed)
     }
+
+    private fun ProtectionReport.withDirectRepair(repaired: Boolean): ProtectionReport =
+        if (repaired && !guardChanged) copy(guardChanged = true) else this
 }

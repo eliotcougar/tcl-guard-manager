@@ -7,10 +7,36 @@ import dadb.AdbConnectException
 import dadb.AdbKeyPair
 import dadb.AdbTimeoutException
 import dadb.Dadb
+import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 
 internal data class ShellResult(val output: String, val exitCode: Int)
+
+private const val AUTHORIZATION_MESSAGE =
+    "Approve this app's USB debugging key, then use Apply now"
+
+internal fun adbFailureReport(error: Exception, duringHandshake: Boolean): ProtectionReport {
+    // Android can leave a refused RSA prompt pending until the handshake
+    // times out. Dadb wraps that timeout in AdbConnectException.
+    val needsAuthorization = error is AdbAuthException || (duringHandshake && when (error) {
+        is AdbConnectException -> error.cause !is ConnectException
+        is AdbTimeoutException, is SocketTimeoutException -> true
+        else -> false
+    })
+    if (needsAuthorization) {
+        return ProtectionReport.connectionFailure(
+            ConnectionState.AUTHORIZATION_REQUIRED, AUTHORIZATION_MESSAGE
+        )
+    }
+    val message = when (error) {
+        is AdbTimeoutException, is SocketTimeoutException -> "A local ADB shell command timed out"
+        is AdbConnectException -> "The local ADB connection is unavailable"
+        else -> "Local ADB failed: ${error.message ?: error.javaClass.simpleName}"
+    }
+    return ProtectionReport.connectionFailure(ConnectionState.ADB_UNAVAILABLE, message)
+}
 
 internal class LocalAdbClient(private val context: Context) {
     fun execute(
@@ -25,7 +51,14 @@ internal class LocalAdbClient(private val context: Context) {
         }
 
         return synchronized(adbOperationLock) {
-            var connectionEstablished = false
+            val preferences = ProtectionPreferences(context)
+            // Recheck after waiting for any interactive operation ahead of us.
+            if (!interactive && preferences.backgroundAuthorizationPaused) {
+                return@synchronized ProtectionReport.connectionFailure(
+                    ConnectionState.AUTHORIZATION_REQUIRED, AUTHORIZATION_MESSAGE
+                )
+            }
+            var duringHandshake = false
             try {
                 val timeout = if (interactive) INTERACTIVE_TIMEOUT_MS else BACKGROUND_TIMEOUT_MS
                 val adb = cachedAdb ?: run {
@@ -43,57 +76,22 @@ internal class LocalAdbClient(private val context: Context) {
                         socketTimeout = timeout
                     ).also { cachedAdb = it }
                 }
-                connectionEstablished = true
+                // Dadb.create() is lazy. Reading the negotiated features forces
+                // authentication even on a cached client that must reconnect.
+                duringHandshake = true
+                adb.supportsFeature("shell_v2")
+                duringHandshake = false
                 operation { command ->
                     val response = adb.shell(command)
                     ShellResult(response.allOutput.trim(), response.exitCode)
                 }
-            } catch (_: AdbAuthException) {
+            } catch (error: Exception) {
                 invalidateCachedAdb()
-                ProtectionReport.connectionFailure(
-                    ConnectionState.AUTHORIZATION_REQUIRED,
-                    "Approve this app's USB debugging key, then apply again"
-                )
-            } catch (_: AdbTimeoutException) {
-                invalidateCachedAdb()
-                if (connectionEstablished) {
-                    ProtectionReport.connectionFailure(
-                        ConnectionState.ADB_UNAVAILABLE,
-                        "A local ADB shell command timed out"
-                    )
-                } else {
-                    ProtectionReport.connectionFailure(
-                        ConnectionState.AUTHORIZATION_REQUIRED,
-                        "Approve this app's USB debugging key, then apply again"
-                    )
+                val report = adbFailureReport(error, duringHandshake)
+                if (report.connectionState == ConnectionState.AUTHORIZATION_REQUIRED) {
+                    preferences.backgroundAuthorizationPaused = true
                 }
-            } catch (_: AdbConnectException) {
-                invalidateCachedAdb()
-                if (connectionEstablished) {
-                    ProtectionReport.connectionFailure(
-                        ConnectionState.ADB_UNAVAILABLE,
-                        "The active local ADB connection was lost"
-                    )
-                } else {
-                    ProtectionReport.connectionFailure(
-                        ConnectionState.AUTHORIZATION_REQUIRED,
-                        "Approve this app's USB debugging key, then apply again"
-                    )
-                }
-            } catch (error: Throwable) {
-                invalidateCachedAdb()
-                ProtectionReport.connectionFailure(
-                    if (connectionEstablished) {
-                        ConnectionState.ADB_UNAVAILABLE
-                    } else {
-                        ConnectionState.AUTHORIZATION_REQUIRED
-                    },
-                    if (connectionEstablished) {
-                        "Local ADB failed: ${error.message ?: error.javaClass.simpleName}"
-                    } else {
-                        "Approve this app's USB debugging key, then apply again"
-                    }
-                )
+                report
             }
         }
     }

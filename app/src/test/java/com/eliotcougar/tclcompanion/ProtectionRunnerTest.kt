@@ -416,6 +416,114 @@ class ProtectionRunnerTest {
     }
 
     @Test
+    fun monitorRestoresDisabledPackagesAndVerificationRequiresReadBack() {
+        val installed = setOf(COMPANION, VPN, TclProtectionProtocol.APP_STATE_CONTROLLER_PACKAGE)
+        val runner = ProtectionRunner(COMPANION, installed::contains, { false }, { _, _ -> false })
+        val config = ProtectionConfig(setOf(VPN), false, null, false)
+        var disabled = true
+        var acceptEnable = false
+        val commands = mutableListOf<String>()
+        val shell: (String) -> ShellResult = { command ->
+            commands += command
+            when (command) {
+                "pm list packages -d --user 0" -> ShellResult(
+                    if (disabled) "package:$VPN.beta\npackage:$VPN" else "package:$VPN.beta", 0
+                )
+                "pm enable --user 0 $VPN" -> {
+                    if (acceptEnable) disabled = false
+                    ShellResult("Request accepted", 0)
+                }
+                "dumpsys deviceidle whitelist" -> ShellResult("$COMPANION,$VPN", 0)
+                else -> ShellResult("", 1)
+            }
+        }
+        val verification = runner.verify(config, shell)
+        assertFalse(verification.complete)
+        assertTrue(verification.details.any { it.contains("disabled: $VPN") })
+        assertTrue(commands.none { it.startsWith("pm enable") })
+        assertFalse(runner.monitorGuard(config, shell).complete)
+        acceptEnable = true
+        assertTrue(runner.monitorGuard(config, shell).complete)
+        assertFalse(disabled)
+        assertTrue(runner.verify(config, shell).complete)
+        assertTrue(runner.monitorGuard(config, shell).complete)
+        runner.apply(config, shell)
+        assertEquals(2, commands.count { it == "pm enable --user 0 $VPN" })
+        assertTrue(commands.none { it == "pm enable --user 0 $COMPANION" })
+    }
+
+    @Test
+    fun ambiguousOrMalformedProviderRowsAreNeverWritten() {
+        val device = LegacyPersistentPolicyShell().apply {
+            appBootJson = """[{"serviceStartForegroundWhiteList":{"packageName":"com.vendor.keep"}}]"""
+        }
+        val runner = ProtectionRunner(COMPANION, { it == COMPANION }, { false }, { _, _ -> false })
+        val config = ProtectionConfig(emptySet(), false, null, false)
+        val report = runner.apply(config) { command ->
+            val result = device.execute(command)
+            if (command.startsWith("content query") && "KillWhiteList" in result.output) {
+                ShellResult("${result.output}\n${result.output}", 0)
+            } else result
+        }
+        assertFalse(report.complete)
+        assertTrue(report.details.any { it.contains("TCL config is unreadable") })
+        assertTrue(report.details.any { it.contains("AppBootPolicy is unreadable") })
+        assertTrue(report.guardChanged)
+        assertTrue(report.issues.none { "nothing was changed" in it || "whitelist restored" in it })
+        assertTrue(device.commands.none { it.startsWith("content update") })
+    }
+
+    @Test
+    fun legacyContentToolRetriesEscapedJsonOnlyAfterRecheckingTheRow() {
+        val device = LegacyPersistentPolicyShell()
+        val runner = ProtectionRunner(COMPANION, { it == COMPANION }, { false }, { _, _ -> false })
+        val config = ProtectionConfig(emptySet(), false, null, false)
+        var rejected = 0
+        var retried = 0
+        val report = runner.apply(config) { command ->
+            when {
+                !command.startsWith("content update ") -> device.execute(command)
+                "\\:" !in command -> {
+                    rejected++
+                    ShellResult("usage: content\n[ERROR] Binding not well formed: config_content:s:[]", 0)
+                }
+                else -> {
+                    retried++
+                    device.execute(command.replace("\\:", ":"))
+                    ShellResult("", 0)
+                }
+            }
+        }
+        assertTrue(report.complete)
+        assertEquals(2, rejected)
+        assertEquals(2, retried)
+        assertTrue(COMPANION in device.tguardJson)
+        assertTrue(device.appBootSnapshot().isCompanionProtected(COMPANION)!!)
+    }
+
+    @Test
+    fun changedRowAfterBindingErrorAndSilentNoOpCannotReportSuccess() {
+        val device = LegacyPersistentPolicyShell()
+        val runner = ProtectionRunner(COMPANION, { it == COMPANION }, { false }, { _, _ -> false })
+        var updates = 0
+        val report = runner.apply(ProtectionConfig(emptySet(), false, null, false)) { command ->
+            when {
+                !command.startsWith("content update ") -> device.execute(command)
+                "TGuardMemoryManager" in command -> {
+                    updates++
+                    device.tguardJson = device.tguardJson.replace(OEM, "com.changed.app")
+                    ShellResult("[ERROR] Binding not well formed: config_content:s:[]", 0)
+                }
+                else -> ShellResult("", 0)
+            }
+        }
+        assertFalse(report.complete)
+        assertEquals(1, updates)
+        assertTrue(report.details.any { it.contains("provider row changed") })
+        assertTrue(report.details.any { it.contains("AppBootPolicy did not retain") })
+    }
+
+    @Test
     fun earlyBootKeepsRetryingUntilKnownLegacyServiceAppears() {
         val installed = setOf(
             COMPANION,
@@ -518,6 +626,136 @@ class ProtectionRunnerTest {
                 )
             }
         )
+    }
+
+    @Test
+    fun repeatApplyHasNoWritesAndSharesVerificationReadsWithTheStatusTable() {
+        val installed = setOf(COMPANION, VPN, PLAYER, TclProtectionProtocol.APP_STATE_CONTROLLER_PACKAGE)
+        val runner = ProtectionRunner(COMPANION, installed::contains, { it == VPN }, { _, _ -> true })
+        val device = FakeShell(linkedSetOf(OEM))
+        val config = ProtectionConfig(setOf(PLAYER), true, VPN, true)
+        val commands = mutableListOf<String>()
+        val shell: (String) -> ShellResult = {
+            commands += it
+            if (it == "pm list packages -d --user 0") ShellResult("package:$VPN.beta", 0)
+            else device.execute(it)
+        }
+        val initial = runner.apply(config, shell)
+        assertTrue(initial.issues.toString(), initial.complete)
+        commands.clear()
+        val repeat = runner.apply(config, shell)
+        assertTrue(repeat.complete)
+        assertFalse(repeat.guardChanged)
+        assertEquals(initial.appStatuses, repeat.appStatuses)
+        assertEquals(1, commands.count { it == "dumpsys deviceidle whitelist" })
+        assertEquals(1, commands.count { it == "settings get secure always_on_vpn_app" })
+        assertEquals(1, commands.count { it == "pm list packages -d --user 0" })
+        assertEquals(6, commands.count { it.startsWith("appops get ") })
+        assertEquals(commands.distinct(), commands)
+        val applyReads = commands.toList()
+        commands.clear()
+        assertTrue(runner.verify(config, shell).complete)
+        assertEquals(applyReads, commands)
+        commands.clear()
+        assertTrue(runner.monitorGuard(config, shell).complete)
+        assertFalse(commands.any { it.startsWith("appops ") || it.startsWith("settings ") })
+        assertEquals(1, commands.count { it.startsWith("pm list ") })
+    }
+
+    @Test
+    fun readBackFailureIsVisibleInBothReportAndStatus() {
+        val runner = ProtectionRunner(COMPANION, { it == COMPANION }, { false }, { _, _ -> true })
+        val device = FakeShell(linkedSetOf(OEM, COMPANION))
+        val report = runner.apply(ProtectionConfig(emptySet(), false, null, false)) {
+            when {
+                it.startsWith("appops set ") || it.startsWith("dumpsys deviceidle whitelist +") ->
+                    ShellResult("", 0)
+                it == "dumpsys deviceidle whitelist" -> ShellResult("system-excidle,$COMPANION,1234", 0)
+                else -> device.execute(it)
+            }
+        }
+        assertFalse(report.complete)
+        assertEquals(3, report.issues.size)
+        val row = report.appStatuses.single()
+        assertEquals(ProtectionState.INACTIVE, row.batteryExemption)
+        assertEquals(ProtectionState.INACTIVE, row.bootPermission)
+        assertEquals(ProtectionState.INACTIVE, row.associationPermission)
+    }
+
+    @Test
+    fun vpnSelectionMustBeReadBackBeforeChangingLockdown() {
+        val runner = ProtectionRunner(COMPANION, { it == COMPANION || it == VPN }, { it == VPN }, { _, _ -> false })
+        val device = FakeShell(linkedSetOf(OEM, COMPANION, VPN))
+        val config = ProtectionConfig(emptySet(), true, VPN, true)
+        val report = runner.apply(config) { command ->
+            if (command.startsWith("settings put secure always_on_vpn_app")) ShellResult("", 0)
+            else device.execute(command)
+        }
+        assertFalse(report.complete)
+        assertTrue(report.issues.any { "VPN selection" in it })
+        assertFalse(device.commands.any { "settings put secure always_on_vpn_lockdown" in it })
+        device.alwaysOnVpnPackage = VPN
+        device.commands.clear()
+        assertTrue(runner.apply(config, device::execute).complete)
+        assertEquals(listOf("settings put secure always_on_vpn_lockdown 1"),
+            device.commands.filter { it.startsWith("settings put") })
+    }
+
+    @Test
+    fun liveWhitelistIsRereadBeforeReplacingAndAllEntriesMustSurvive() {
+        val runner = ProtectionRunner(COMPANION, { it == COMPANION }, { false }, { _, _ -> false })
+        val device = FakeShell(linkedSetOf(OEM))
+        val config = ProtectionConfig(emptySet(), false, null, false)
+        var dumps = 0
+        val report = runner.apply(config) { cmd ->
+            if (cmd == GuardProtocol.DUMP_COMMAND && ++dumps == 2) device.guardPackages += PLAYER
+            val result = device.execute(cmd)
+            if (" mKillWhiteList " in cmd) {
+                assertTrue(PLAYER in cmd)
+                device.guardPackages -= OEM
+            }
+            result
+        }
+        assertFalse(report.complete)
+        assertTrue(report.issues.any { OEM in it })
+        assertTrue(PLAYER in report.observedGuardPackages)
+    }
+
+    @Test
+    fun malformedLiveWhitelistBlocksReplacementEvenWithValidPersistentConfig() {
+        val runner = ProtectionRunner(COMPANION, { it == COMPANION }, { false }, { _, _ -> false })
+        val device = LegacyPersistentPolicyShell()
+        val report = runner.apply(ProtectionConfig(emptySet(), false, null, false)) { cmd ->
+            if (cmd == GuardProtocol.DUMP_COMMAND) ShellResult("KillWhiteList: $OEM\nKillWhiteList: ???", 0)
+            else device.execute(cmd)
+        }
+        assertFalse(report.complete)
+        assertTrue(device.commands.none { " mKillWhiteList " in it })
+        assertEquals(ProtectionState.INACTIVE, report.appStatuses.single().killWhitelist)
+    }
+
+    @Test
+    fun monitorReusesDirectChecksOnlyForThisCycleAndDiscoversNewProviders() {
+        val runner = ProtectionRunner(COMPANION, { it == COMPANION }, { false }, { _, _ -> false })
+        val device = LegacyPersistentPolicyShell()
+        val config = ProtectionConfig(emptySet(), false, null, false)
+        assertTrue(runner.apply(config, device::execute).complete)
+        val authority = TclProtectionProtocol.LEGACY_CONFIG_AUTHORITY
+        val tguard = TclProtectionProtocol.parseConfigContent(
+            TclProtectionProtocol.TGUARD_MEMORY_MANAGER, authority, device.tguardJson
+        )!!
+        val startup = device.appBootSnapshot()
+        device.commands.clear()
+        assertTrue(runner.monitorGuard(
+            config, mapOf(tguard.uri to tguard, startup.uri to startup), device::execute
+        ).complete)
+        assertTrue(device.commands.none { it == tguard.queryCommand || it == startup.queryCommand })
+        assertEquals(1, device.commands.count { TclProtectionProtocol.MODERN_CONFIG_AUTHORITY in it })
+        device.commands.clear()
+        device.tguardJson = """[{"name":"KillWhiteList","value":["$OEM"]}]"""
+        assertTrue(runner.monitorGuard(config, device::execute).guardChanged)
+        assertTrue(COMPANION in device.tguardJson)
+        assertTrue(device.commands.any { TclProtectionProtocol.MODERN_CONFIG_AUTHORITY in it })
     }
 
     private class LegacyPersistentPolicyShell {

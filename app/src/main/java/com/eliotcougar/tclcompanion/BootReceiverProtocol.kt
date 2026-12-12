@@ -12,5 +12,9 @@ internal object BootReceiverProtocol {
 
     fun enableCommand(packageName: String, componentName: String): String? =
         componentName.takeIf { isValidComponent(packageName, it) }
-            ?.let { "pm enable --user 0 $it" }
+            ?.let {
+                // Preserve the literal dollar sign in nested classes.
+                val component = if ('$' in it) "'$it'" else it
+                "pm enable --user 0 $component"
+            }
 }

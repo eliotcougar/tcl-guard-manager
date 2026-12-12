@@ -21,9 +21,15 @@ class BootReceiver : BroadcastReceiver() {
             event = event,
             setupComplete = preferences.setupComplete,
             startEarlyAtBoot = preferences.startAtBootEnabled,
-            monitorContinuously = preferences.monitoringEnabled
+            monitorContinuously = preferences.monitoringEnabled,
+            authorizationPaused = preferences.backgroundAuthorizationPaused
         )
         if (!decision.shouldStart) return
+        // Keep the early provider attempt ahead of service startup on opted-in
+        // TVs. A cold activity launch or an ignored broadcast must be passive.
+        if (preferences.startAtBootEnabled && event != BootEvent.PACKAGE_REPLACED) {
+            EarlyProtectionBurst.startAtBoot(context, preferences.config)
+        }
         ProtectionService.start(
             context = context,
             runOnce = decision.runOnce

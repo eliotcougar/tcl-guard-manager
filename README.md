@@ -17,7 +17,7 @@ by the user.
 > supported by TCL. Read [Compatibility and limitations](#compatibility-and-limitations)
 > before installing it.
 
-Version **0.3.4** is an experimental compatibility release. It detects
+Version **0.3.6** is an experimental maintenance release. It detects
 capabilities at runtime rather than assuming that every `com.tcl.guard` package
 contains the same service.
 
@@ -36,7 +36,7 @@ contains the same service.
 - Persists the TGuard 1.x kill whitelist through both known TCL ConfigProvider
   authorities so TGuard can load protected packages before third-party boot
   receivers run.
-- Repairs TCL's separate `AppBootPolicy` for Guard Manager itself, supporting
+- Repairs TCL's separate `AppBootPolicy` for managed packages, supporting
   both foreground-service whitelist and blacklist firmware variants.
 - Preserves unrelated OEM policy data and refuses to write malformed or
   unparseable configuration.
@@ -88,57 +88,66 @@ The two background controls are independent:
 
 - **Start early at boot** requests direct-boot delivery and runs a protection
   cycle as soon as Android allows it. With continuous monitoring disabled, the
-  service stops after a supported OEM architecture becomes available.
+  service stops after a full cycle verifies all requested protections.
 - **Monitor OEM protection every 15 seconds** keeps a foreground service active
   and restores the detected writable OEM policy. It can start at normal boot
   without enabling the early direct-boot option.
 
-Neither background mode runs until the first successful **Apply now** cycle.
-**Verify current status** is read-only.
+Neither background mode runs until **Apply now** connects to local ADB.
+With both switches off, boot broadcasts, app updates and opening the app
+do not trigger automatic policy changes. **Verify current status** is read-only.
 
 ## Status table
 
-The compact status table reports the most recent full verification:
+When a check fails, the summary shows up to three issues, including the
+affected packages or policy modules. The compact status table reports the
+most recent full verification.
 
 | Column | Meaning |
 | --- | --- |
 | Running | A process for the app was present in the latest Apply/Verify snapshot |
 | OEM | Protected by every detected writable OEM process policy |
-| Boot | TCL auto-start app-op is allowed |
+| Boot | The TCL auto-start app-op is allowed or the required boot receivers are enabled |
 | Association | TCL association-start app-op is allowed |
-| Battery | Present in Android's device-idle allowlist |
+| Battery | Present in Android's full device-idle allowlist |
 | VPN | Selected as Android's always-on VPN |
 
 A green check means active, a red cross means missing, and a gray circle means
 the protection does not apply to that app. The 15-second monitor updates its
 cycle timestamp and OEM repair result, but it intentionally does not refresh
-the **Running** process snapshot.
+the **Running** process snapshot. The open screen updates when a new report
+arrives and keeps the focused row selected.
 
 ## How it works
 
-TCL Guard Manager uses two deliberately narrow control paths inside the TV:
+TCL Guard Manager checks and repairs protections locally on the TV.
 
-1. **Immediate provider protection.** Once initial setup has succeeded, every
-   Guard Manager process start first attempts a direct `ContentResolver`
-   update of the existing `TGuardMemoryManager`, `BackgroundProcess`,
-   `StandbyProcess`, and `AppBootPolicy` rows. Only rows already present on the
-   TV are changed. The first attempt is synchronous, followed by a short burst
-   through the first 2.25 seconds. This path does not wait for ADB and gives
-   direct-boot-capable firmware several chances to load the protected set before
-   its first cleanup pass.
+1. **Immediate provider protection.** Explicit Apply and authorized background
+   cycles use `ContentResolver` to update existing `TGuardMemoryManager`,
+   `BackgroundProcess`, `StandbyProcess`, and `AppBootPolicy` rows. With early
+   boot enabled, the receiver queues the first direct attempt before requesting
+   the service. Seven more attempts follow over 2.25 seconds to catch providers
+   that are still starting. The receiver does not block the main thread on a
+   provider query. Manual Apply and ordinary monitoring use one direct pass.
 2. **Capability-driven loopback ADB.** The full cycle connects only to
    `127.0.0.1:5555`, probes the legacy Guard service, both known TCL provider
    authorities, and every supported policy module, then applies only the
-   detected subset. The connection is reused by the monitor rather than
-   creating a new RSA session every 15 seconds.
+   detected subset. The monitor keeps its ADB connection open between checks.
+   Each monitor cycle reuses rows
+   verified directly in that cycle and falls back to shell probes where needed.
+   Missing providers are probed again on the next cycle.
 3. **Read, merge, write, verify.** Provider JSON is never replaced from a
    template. The manager preserves unknown keys and OEM entries, changes only
    the selected package membership, updates the existing row, and reads it
-   back. Malformed or ambiguous rows are left unchanged.
+   back. Multiple rows, ambiguous policies, duplicate managed lists and
+   malformed package arrays are rejected before writing.
 4. **Independent Android/TCL controls.** After process policy, the full cycle
    verifies applicable TCL start app-ops—or actual `BOOT_COMPLETED` receiver
    state on early R75—Android's device-idle allowlist, and the selected
-   always-on VPN and lockdown secure settings.
+   always-on VPN and lockdown secure settings. The manager reads the disabled
+   package list and battery allowlist once per check, then reads them again
+   after any changes. It skips writes for settings already in the desired state.
+   A change of VPN provider must be confirmed before setting lockdown.
 
 Package names are validated, and the user interface exposes no free-form shell
 input.
@@ -154,19 +163,20 @@ so dormant factory data is not presented as active OEM protection.
 
 The direct-boot receiver requests priority `1000`. Configuration and the
 generated ADB key live in device-protected app storage. The notification
-channel is created during interactive setup; when the boot service is later
-requested, it calls `startForeground()` before reading preferences or doing
+channel is created during interactive setup. The boot service calls `startForeground()` before reading preferences or doing
 other synchronous system work, and reasserts foreground state on every
-explicit start and notification refresh.
+explicit start. Unchanged monitor summaries do not repost the notification.
 
 **Start early at boot** and **Monitor OEM protection every 15 seconds** remain
 separate, opt-in controls. The first requests a one-shot full cycle at locked
-boot; the second keeps the foreground service alive. After its first full
-cycle, monitoring uses the lighter OEM-policy repair path. Connection failures
-back off from 15 seconds to 5 minutes, while a not-yet-available Guard backend
-is retried more aggressively from 2 seconds to 1 minute. An authorization
-failure pauses background work after the first RSA prompt; selecting
-**Apply now** explicitly resumes it.
+boot. The second keeps the foreground service alive. Monitoring switches to
+lighter OEM checks only after full verification succeeds. A successful
+interactive Apply satisfies that requirement and starts the 15-second timer.
+Failed connections and incomplete full cycles retry with delays from 15 seconds
+to 5 minutes.
+If the Guard endpoint is still starting, delays range from 2 seconds to 1
+minute. A rejected or timed-out RSA handshake pauses automatic work. Use
+**Apply now** and approve the prompt to resume it.
 
 ## Compatibility matrix
 
@@ -179,7 +189,7 @@ failure pauses background work after the first RSA prompt; selecting
 | TGuard 2.x / `StandbyProcess` | Removes selected packages from standby process and wakelock blacklists; no positive general kill whitelist was found | Named TCL app-ops | Battery and always-on VPN |
 | Modern TGuard without a writable policy row | Not available; shown neutral | Named TCL app-ops when available | Battery and always-on VPN |
 | `com.tcl.tvweishi` | No writable kill whitelist found | Numeric vendor op `28` (`OP_AUTO_LAUNCH`), only after package detection | Battery and always-on VPN |
-| `com.tcl.appstatecontroller` | No exported internal whitelist API | Keeps selected packages enabled and requests experimental enable-list enrollment | Combined with any architecture above |
+| `com.tcl.appstatecontroller` | No exported internal whitelist API | Re-enables disabled packages and verifies the result without interrupting already-enabled apps | Combined with any architecture above |
 
 The known policies are probed through both
 `content://com.tcl.config.ConfigProvider/` and
@@ -305,7 +315,7 @@ fixture, preventing it from running that command against genuine TCL Guard.
 
 A stock Android image cannot implement TCL's private services, provider rows,
 or app-ops. Those command paths have unit-test coverage but still require
-compatible TCL hardware for end-to-end validation. Version 0.3.3 is
+compatible TCL hardware for end-to-end validation. Version 0.3.6 is
 experimental until each architecture is exercised on representative TVs.
 
 ## Project layout

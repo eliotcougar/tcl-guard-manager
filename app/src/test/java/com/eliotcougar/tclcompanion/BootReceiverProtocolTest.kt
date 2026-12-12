@@ -31,6 +31,12 @@ class BootReceiverProtocolTest {
     }
 
     @Test
+    fun quotesNestedClassesSoTheShellPreservesTheirNames() {
+        val component = "$PACKAGE/.Startup\$Receiver"
+        assertEquals("pm enable --user 0 '$component'", BootReceiverProtocol.enableCommand(PACKAGE, component))
+    }
+
+    @Test
     fun rejectsComponentsThatCouldEscapeTheShellCommand() {
         assertFalse(
             BootReceiverProtocol.isValidComponent(

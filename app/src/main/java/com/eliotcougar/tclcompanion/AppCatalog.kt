@@ -41,8 +41,8 @@ class AppCatalog(private val context: Context) {
             .toList()
     }
 
-    fun vpnApps(): List<AppEntry> {
-        val intent = Intent(VpnService.SERVICE_INTERFACE)
+    private fun vpnApplications(packageName: String? = null): Sequence<ApplicationInfo> {
+        val intent = Intent(VpnService.SERVICE_INTERFACE).setPackage(packageName)
         val services = if (Build.VERSION.SDK_INT >= 33) {
             packageManager.queryIntentServices(
                 intent,
@@ -55,11 +55,14 @@ class AppCatalog(private val context: Context) {
         return services.asSequence()
             .filter { it.serviceInfo?.permission == Manifest.permission.BIND_VPN_SERVICE }
             .mapNotNull { it.serviceInfo?.applicationInfo }
+    }
+
+    fun vpnApps(): List<AppEntry> =
+        vpnApplications()
             .distinctBy { it.packageName }
             .map(::toEntry)
             .sortedWith(compareBy<AppEntry>({ it.label.lowercase() }, { it.packageName }))
             .toList()
-    }
 
     fun isInstalled(packageName: String): Boolean =
         runCatching {
@@ -75,7 +78,7 @@ class AppCatalog(private val context: Context) {
         }.isSuccess
 
     fun isVpnApp(packageName: String): Boolean =
-        vpnApps().any { it.packageName == packageName }
+        vpnApplications(packageName).any { it.packageName == packageName }
 
     fun isAppOpRequested(packageName: String, operation: String): Boolean {
         val packageInfo = packageInfo(packageName) ?: return false
@@ -140,13 +143,15 @@ class AppCatalog(private val context: Context) {
         }.getOrNull().orEmpty().ifBlank { packageName }
 
     fun versionName(packageName: String): String? =
-        packageInfo(packageName)?.versionName?.takeIf(String::isNotBlank)
+        packageInfo(packageName, flags = 0)?.versionName?.takeIf(String::isNotBlank)
 
-    private fun packageInfo(packageName: String): PackageInfo? {
-        val flags = PackageManager.GET_PERMISSIONS or
+    private fun packageInfo(
+        packageName: String,
+        flags: Int = PackageManager.GET_PERMISSIONS or
             PackageManager.GET_RECEIVERS or
             PackageManager.GET_SERVICES or
             PackageManager.MATCH_DISABLED_COMPONENTS
+    ): PackageInfo? {
         return runCatching {
             if (Build.VERSION.SDK_INT >= 33) {
                 packageManager.getPackageInfo(

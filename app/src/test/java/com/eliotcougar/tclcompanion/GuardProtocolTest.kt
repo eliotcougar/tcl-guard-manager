@@ -2,24 +2,21 @@ package com.eliotcougar.tclcompanion
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GuardProtocolTest {
     @Test
-    fun parsesOnlyExactKillWhitelistEntries() {
-        val output = """
+    fun rejectsPartialWhitelistInsteadOfOverwritingUnknownEntries() {
+        val dump = """
             KillWhiteList
             KillWhiteList:          com.tcl.tvinput
             OneKeyCleanWhiteList:    com.example.cleaner
-            KillWhiteList:          invalid package
             KillWhiteList:          com.v2ray.ang
         """.trimIndent()
-
-        assertEquals(
-            linkedSetOf("com.tcl.tvinput", "com.v2ray.ang"),
-            GuardProtocol.parseKillWhitelist(output)
-        )
+        assertEquals(linkedSetOf("com.tcl.tvinput", "com.v2ray.ang"), GuardProtocol.parseKillWhitelist(dump))
+        assertTrue(GuardProtocol.parseKillWhitelist("$dump\nKillWhiteList: invalid package").isEmpty())
     }
 
     @Test
@@ -58,19 +55,18 @@ class GuardProtocolTest {
     }
 
     @Test
-    fun verificationDoesNotAcceptPackagePrefixes() {
-        assertTrue(
-            GuardProtocol.containsPackage(
-                "system-excidle,com.v2ray.ang",
-                "com.v2ray.ang"
-            )
-        )
-        assertFalse(
-            GuardProtocol.containsPackage(
-                "system-excidle,com.v2ray.ang.fake",
-                "com.v2ray.ang"
-            )
-        )
+    fun fullIdleExemptionsExcludeExceptIdleEntriesAndPackagePrefixes() {
+        val output = "system-excidle,com.example.vpn,1001\nsystem,com.example.vpn.beta,1002\nuser,com.example.player,1003"
+        assertEquals(setOf("com.example.vpn.beta", "com.example.player"), GuardProtocol.idleExemptions(output))
+    }
+
+    @Test
+    fun packageListMatchesOnlyExactPackageLinesAndRejectsCommandErrors() {
+        val app = "com.example.player"
+        assertEquals(setOf("$app.beta", app), GuardProtocol.listedPackages("package:$app.beta\r\npackage:$app"))
+        assertEquals(emptySet<String>(), GuardProtocol.listedPackages(""))
+        assertNull(GuardProtocol.listedPackages("Error: Package manager unavailable"))
+        assertNull(GuardProtocol.listedPackages("package:$app\nFailure"))
     }
 
     @Test
@@ -94,6 +90,14 @@ class GuardProtocolTest {
     }
 
     @Test
+    fun operationNamesAndModesAreExact() {
+        assertFalse(GuardProtocol.isAppOpAllowed("MY_APP_AUTO_START: allow", "APP_AUTO_START"))
+        assertFalse(GuardProtocol.isAppOpAllowed("APP_AUTO_START: deny; previous=allow", "APP_AUTO_START"))
+        assertTrue(TclProtectionProtocol.isAnyAppOpAllowed("AUTO_LAUNCH: allow; time=5"))
+        assertFalse(TclProtectionProtocol.isAnyAppOpAllowed("AUTO_LAUNCH: deny; previous=allow"))
+    }
+
+    @Test
     fun detectsMainOrSecondaryPackageProcessesWithoutPrefixMatches() {
         val output = """
             USER PID PPID VSZ RSS WCHAN ADDR S NAME
@@ -102,8 +106,8 @@ class GuardProtocolTest {
             u0_a14 102 1 0 0 0 0 S com.example.player.fake
         """.trimIndent()
 
-        assertTrue(GuardProtocol.isProcessRunning(output, "com.example.player"))
-        assertTrue(GuardProtocol.isProcessRunning(output, "com.example.vpn"))
-        assertFalse(GuardProtocol.isProcessRunning(output, "com.example.missing"))
+        assertTrue("com.example.player" in GuardProtocol.runningPackages(output))
+        assertTrue("com.example.vpn" in GuardProtocol.runningPackages(output))
+        assertFalse("com.example.missing" in GuardProtocol.runningPackages(output))
     }
 }

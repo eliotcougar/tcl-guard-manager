@@ -2,6 +2,7 @@ package com.eliotcougar.tclcompanion
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 
 internal object TclProtectionProtocol {
     const val TGUARD_PACKAGE = "com.tcl.guard"
@@ -11,6 +12,9 @@ internal object TclProtectionProtocol {
     const val LEGACY_CONFIG_AUTHORITY = "com.tcl.config.ConfigProvider"
     const val MODERN_CONFIG_AUTHORITY = "com.tcl.providers.config"
     const val LEGACY_AUTO_LAUNCH_OP = "28"
+
+    // Direct boot retries and ADB read/merge/write must not race each other.
+    val writeLock = Any()
 
     val CONFIG_AUTHORITIES = listOf(
         LEGACY_CONFIG_AUTHORITY,
@@ -63,15 +67,21 @@ internal object TclProtectionProtocol {
                 "--projection project_id:config_content"
     }
 
+    interface PolicySnapshot {
+        val uri: String
+        val queryCommand: String
+        fun encoded(): String
+    }
+
     data class ConfigSnapshot(
         val spec: ConfigSpec,
         val authority: String,
         val json: JSONArray
-    ) {
-        val uri: String
+    ) : PolicySnapshot {
+        override val uri: String
             get() = spec.uri(authority)
 
-        val queryCommand: String
+        override val queryCommand: String
             get() = spec.queryCommand(authority)
 
         fun protectedPackages(): LinkedHashSet<String> =
@@ -84,8 +94,10 @@ internal object TclProtectionProtocol {
             val positivelyProtected =
                 !requirePositiveProtection ||
                     spec.ignoreKey == null ||
-                    packageName in valuesFor(spec.ignoreKey)
-            val blocked = spec.blockedKeys.any { packageName in valuesFor(it) }
+                    valuesArray(spec.ignoreKey, false)?.let { contains(it, packageName) } == true
+            val blocked = spec.blockedKeys.any { key ->
+                valuesArray(key, false)?.let { contains(it, packageName) } == true
+            }
             return positivelyProtected && !blocked
         }
 
@@ -112,7 +124,7 @@ internal object TclProtectionProtocol {
             return changed
         }
 
-        fun encoded(): String = json.toString()
+        override fun encoded(): String = json.toString()
 
         private fun valuesFor(key: String): Set<String> {
             val values = valuesArray(key, create = false) ?: return emptySet()
@@ -158,11 +170,11 @@ internal object TclProtectionProtocol {
     data class AppBootPolicySnapshot(
         val authority: String,
         val json: JSONArray
-    ) {
-        val uri: String
+    ) : PolicySnapshot {
+        override val uri: String
             get() = "content://$authority/AppBootPolicy"
 
-        val queryCommand: String
+        override val queryCommand: String
             get() = appBootPolicyQueryCommand(authority)
 
         val foregroundPolicyMode: ForegroundPolicyMode?
@@ -187,23 +199,25 @@ internal object TclProtectionProtocol {
             val root = json.optJSONObject(0) ?: return null
             val foregroundProtected = when (foregroundPolicyMode) {
                 ForegroundPolicyMode.WHITELIST ->
-                    packageNames.all {
-                        it in packageNames(root, FOREGROUND_WHITELIST)
-                    }
-                ForegroundPolicyMode.BLACKLIST ->
-                    packageNames.none {
-                        it in packageNames(root, FOREGROUND_BLACKLIST)
-                    }
+                    packageNames(root, FOREGROUND_WHITELIST).containsAll(packageNames)
+                ForegroundPolicyMode.BLACKLIST -> {
+                    val blocked = packageNames(root, FOREGROUND_BLACKLIST)
+                    packageNames.none { it in blocked }
+                }
                 null -> return null
             }
-            val processProtected = if (root.has(PROCESS_WHITELIST)) {
-                packageNames.all {
-                    it in packageNames(root, PROCESS_WHITELIST)
-                }
-            } else {
-                true
+            return foregroundProtected && (!root.has(PROCESS_WHITELIST) ||
+                packageNames(root, PROCESS_WHITELIST).containsAll(packageNames))
+        }
+
+        fun retainsPolicy(expected: AppBootPolicySnapshot): Boolean {
+            if (foregroundPolicyMode != expected.foregroundPolicyMode) return false
+            val before = expected.json.optJSONObject(0) ?: return false
+            val after = json.optJSONObject(0) ?: return false
+            return POLICY_KEYS.all { key ->
+                !before.has(key) || (after.has(key) &&
+                    packageNames(after, key).containsAll(packageNames(before, key)))
             }
-            return foregroundProtected && processProtected
         }
 
         fun protectCompanion(packageName: String): Boolean {
@@ -248,22 +262,24 @@ internal object TclProtectionProtocol {
 
         fun advanceDynamicVersion(): Boolean {
             val root = json.optJSONObject(0) ?: return false
-            val version = (root.opt("version") as? Number)?.toInt()
-                ?.takeIf { it >= 0 }
-                ?: return false
-            val subVersion = (root.opt("subVersion") as? Number)?.toInt()
-                ?.takeIf { it >= 0 }
-                ?: return false
+            fun integer(key: String): Int? {
+                val value = (root.opt(key) as? Number)?.toDouble() ?: return null
+                return value.toInt().takeIf { it >= 0 && it.toDouble() == value }
+            }
+            val version = integer("version") ?: return false
+            val subVersion = integer("subVersion") ?: return false
+            if (subVersion > MAX_APP_BOOT_SUB_VERSION) return false
             if (subVersion < MAX_APP_BOOT_SUB_VERSION) {
                 root.put("subVersion", subVersion + 1)
             } else {
+                if (version == Int.MAX_VALUE) return false
                 root.put("version", version + 1)
                 root.put("subVersion", 0)
             }
             return true
         }
 
-        fun encoded(): String = json.toString()
+        override fun encoded(): String = json.toString()
 
         private fun packageNames(root: JSONObject, key: String): Set<String> {
             val values = root.optJSONObject(key)
@@ -284,8 +300,7 @@ internal object TclProtectionProtocol {
             packageName: String
         ): Boolean {
             val policy = root.optJSONObject(key) ?: return false
-            val values = policy.optJSONArray(PACKAGE_NAMES)
-                ?: JSONArray().also { policy.put(PACKAGE_NAMES, it) }
+            val values = policy.optJSONArray(PACKAGE_NAMES) ?: return false
             for (index in 0 until values.length()) {
                 if (values.optString(index) == packageName) return false
             }
@@ -329,9 +344,18 @@ internal object TclProtectionProtocol {
         authority: String,
         content: String
     ): ConfigSnapshot? {
-        return runCatching {
-            ConfigSnapshot(spec, authority, JSONArray(content))
-        }.getOrNull()
+        val json = parsePolicyArray(content) ?: return null
+        val seen = mutableSetOf<String>()
+        for (index in 0 until json.length()) {
+            val entry = json.optJSONObject(index) ?: return null
+            val name = entry.opt("name") as? String ?: return null
+            if (name != spec.ignoreKey && name !in spec.blockedKeys) continue
+            if (!seen.add(name) || !entry.hasStringList("value")) return null
+        }
+        // Some firmware supplies just one blacklist. Unknown-only data must
+        // never count as confirmation that the requested packages are safe.
+        if (seen.isEmpty()) return null
+        return ConfigSnapshot(spec, authority, json)
     }
 
     fun appBootPolicyQueryCommand(authority: String): String =
@@ -350,28 +374,45 @@ internal object TclProtectionProtocol {
         authority: String,
         content: String
     ): AppBootPolicySnapshot? {
-        return runCatching {
-            AppBootPolicySnapshot(authority, JSONArray(content))
-        }.getOrNull()
+        val json = parsePolicyArray(content) ?: return null
+        if (json.length() != 1) return null
+        val root = json.optJSONObject(0) ?: return null
+        if (root.has(FOREGROUND_WHITELIST) && root.has(FOREGROUND_BLACKLIST)) return null
+        for (key in POLICY_KEYS) {
+            if (root.has(key) && root.optJSONObject(key)?.hasStringList(PACKAGE_NAMES) != true) {
+                return null
+            }
+        }
+        return AppBootPolicySnapshot(authority, json)
     }
 
-    fun updateCommand(snapshot: ConfigSnapshot): String =
-        "content update --uri ${snapshot.uri} --bind " +
-            "config_content:s:${shellQuote(snapshot.encoded())}"
+    private fun parsePolicyArray(content: String): JSONArray? = runCatching {
+        val parser = JSONTokener(content)
+        val json = parser.nextValue() as? JSONArray ?: return null
+        json.takeIf { parser.nextClean() == '\u0000' }
+    }.getOrNull()
 
-    fun updateCommand(snapshot: AppBootPolicySnapshot): String =
-        "content update --uri ${snapshot.uri} --bind " +
-            "config_content:s:${shellQuote(snapshot.encoded())}"
+    private fun JSONObject.hasStringList(key: String): Boolean {
+        val values = optJSONArray(key) ?: return false
+        return (0 until values.length()).all { index ->
+            (values.opt(index) as? String)?.isNotBlank() == true
+        }
+    }
+
+    fun updateCommand(snapshot: PolicySnapshot, escapeColons: Boolean = false): String {
+        val content = snapshot.encoded()
+        val value = if (escapeColons) content.replace(":", "\\:") else content
+        return "content update --uri ${snapshot.uri} --bind config_content:s:${shellQuote(value)}"
+    }
 
     fun isContentUpdateSuccessful(output: String): Boolean =
-        Regex("""Updated\s+[1-9]\d*\s+row""", RegexOption.IGNORE_CASE)
-            .containsMatchIn(output)
+        Regex("""Updated\s+1\s+row(?:\(s\)|s)?\.?""", RegexOption.IGNORE_CASE)
+            .matches(output.trim())
+
+    private val allowedMode = Regex("""^[^:\r\n]+:\s*allow(?:[;\s]|$)""", RegexOption.IGNORE_CASE)
 
     fun isAnyAppOpAllowed(output: String): Boolean =
-        output.lineSequence().any { line ->
-            Regex("""(?:^|:|\s)allow(?:\s|$)""", RegexOption.IGNORE_CASE)
-                .containsMatchIn(line)
-        }
+        output.lineSequence().any { allowedMode.containsMatchIn(it) }
 
     fun isUnknownAppOp(output: String): Boolean =
         UNKNOWN_APP_OP_PATTERNS.any { pattern ->
@@ -383,12 +424,12 @@ internal object TclProtectionProtocol {
 
     private fun extractConfigContent(output: String): String? {
         val marker = "config_content="
-        return output.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { marker in it }
-            ?.substringAfter(marker)
-            ?.trim()
-            ?.takeIf { it.startsWith("[") && it.endsWith("]") }
+        // TCL updates by module URI. There is no way to target just the
+        // first project when that URI returns multiple rows.
+        val row = output.lineSequence().filter { it.isNotBlank() }.singleOrNull()
+            ?: return null
+        return row.substringAfter(marker, "").trim()
+            .takeIf { it.startsWith("[") && it.endsWith("]") }
     }
 
     private const val FOREGROUND_WHITELIST =
@@ -396,6 +437,7 @@ internal object TclProtectionProtocol {
     private const val FOREGROUND_BLACKLIST =
         "serviceStartForegroundBlackList"
     private const val PROCESS_WHITELIST = "procWhiteList"
+    private val POLICY_KEYS = listOf(FOREGROUND_WHITELIST, FOREGROUND_BLACKLIST, PROCESS_WHITELIST)
     private const val PACKAGE_NAMES = "packageName"
     private const val MAX_APP_BOOT_SUB_VERSION = 0x1ff
     private val UNKNOWN_APP_OP_PATTERNS = listOf(

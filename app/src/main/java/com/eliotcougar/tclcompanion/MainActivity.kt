@@ -24,11 +24,8 @@ import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
@@ -47,8 +44,10 @@ class MainActivity : Activity() {
     private lateinit var monitoringSwitch: Switch
     private lateinit var applyButton: Button
     private lateinit var verifyButton: Button
-    private var visibleStatusRefreshJob: Job? = null
+    private var stopObservingReports: (() -> Unit)? = null
     private var operationInProgress = false
+    private var pickerLoading = false
+    private var displayedVerificationMillis = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,30 +58,24 @@ class MainActivity : Activity() {
         if (preferences.monitoringEnabled && preferences.setupComplete) {
             ProtectionService.start(this)
         }
-        refreshState()
     }
 
     override fun onResume() {
         super.onResume()
+        refreshDeviceInfo()
         refreshState()
     }
 
     override fun onStart() {
         super.onStart()
-        visibleStatusRefreshJob?.cancel()
-        visibleStatusRefreshJob = activityScope.launch {
-            while (isActive) {
-                delay(VISIBLE_STATUS_REFRESH_MS)
-                if (!operationInProgress) {
-                    refreshStatusSummary()
-                }
-            }
+        stopObservingReports = preferences.observeReports {
+            if (!operationInProgress) refreshStatusSummary()
         }
     }
 
     override fun onStop() {
-        visibleStatusRefreshJob?.cancel()
-        visibleStatusRefreshJob = null
+        stopObservingReports?.invoke()
+        stopObservingReports = null
         super.onStop()
     }
 
@@ -124,6 +117,9 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, enabled ->
                 if (preferences.startAtBootEnabled != enabled) {
                     preferences.startAtBootEnabled = enabled
+                    if (!enabled && !preferences.monitoringEnabled) {
+                        ProtectionService.stop(this@MainActivity)
+                    }
                     refreshState()
                 }
             }
@@ -254,9 +250,13 @@ class MainActivity : Activity() {
         bootSwitch.isChecked = preferences.startAtBootEnabled
         monitoringSwitch.isChecked = preferences.monitoringEnabled
         lockdownSwitch.isEnabled =
-            preferences.manageAlwaysOnVpn && preferences.alwaysOnVpnPackage != null
-        lockdownSwitch.isChecked = preferences.vpnLockdown && lockdownSwitch.isEnabled
+            !operationInProgress && preferences.manageAlwaysOnVpn && preferences.alwaysOnVpnPackage != null
+        lockdownSwitch.isChecked = preferences.vpnLockdown && preferences.alwaysOnVpnPackage != null
 
+        if (!operationInProgress) refreshStatusSummary()
+    }
+
+    private fun refreshDeviceInfo() {
         val deviceInfo = DeviceInfoProvider(this).read()
         deviceText.text = buildString {
             append("TV model: ")
@@ -266,34 +266,30 @@ class MainActivity : Activity() {
             append("\nTCL protection packages: ")
             append(deviceInfo.protectionPackages)
         }
-        val fullCheckedAt = formatTimestamp(preferences.lastFullVerificationEpochMillis)
-        refreshStatusSummary()
-        verificationTimestampText.text =
-            getString(R.string.last_full_verification, fullCheckedAt)
-        renderStatusTable(preferences.lastFullVerificationAppStatuses)
     }
 
     private fun refreshStatusSummary() {
         val checkedAt = formatTimestamp(preferences.lastCheckEpochMillis)
         val bootState = if (preferences.startAtBootEnabled) {
-            if (preferences.setupComplete) {
-                "Enabled for direct boot"
-            } else {
-                "Enabled; use Apply now once to arm it"
+            when {
+                preferences.backgroundAuthorizationPaused -> "Paused until you use Apply now"
+                preferences.setupComplete -> "Enabled for direct boot"
+                else -> "Enabled; use Apply now once to arm it"
             }
         } else {
             "Disabled"
         }
         val monitorState = when {
             !preferences.monitoringEnabled -> "Disabled"
-            !preferences.setupComplete -> "Enabled; use Apply now once to arm it"
             preferences.backgroundAuthorizationPaused ->
-                "Paused until local ADB is authorized again"
+                "Paused until you use Apply now"
+            !preferences.setupComplete -> "Enabled; use Apply now once to arm it"
             else -> "Enabled; checking OEM protection every 15 seconds"
         }
         statusText.text = buildString {
             append("Latest local ADB cycle: ")
             append(preferences.lastSummary)
+            preferences.lastIssues.takeIf { it.isNotEmpty() }?.let { append("\n").append(it) }
             append("\nOEM architecture: ")
             append(preferences.lastOemArchitecture)
             append("\nStart early at boot: ")
@@ -307,9 +303,20 @@ class MainActivity : Activity() {
             append("\nExisting OEM-protected entries: ")
             append(preferences.oemProtectedPackages.size)
         }
+
+        // A background retry can finish while this screen is visible. Keep
+        // the table stable during the intervening OEM-only monitor cycles.
+        val verifiedAt = preferences.lastFullVerificationEpochMillis
+        if (verifiedAt != displayedVerificationMillis) {
+            displayedVerificationMillis = verifiedAt
+            verificationTimestampText.text =
+                getString(R.string.last_full_verification, formatTimestamp(verifiedAt))
+            renderStatusTable(preferences.lastFullVerificationAppStatuses)
+        }
     }
 
     private fun renderStatusTable(statuses: List<AppProtectionStatus>) {
+        val focusedPackage = statusTableContainer.focusedChild?.tag as? String
         statusTableContainer.removeAllViews()
         if (statuses.isEmpty()) {
             statusTableContainer.addView(
@@ -327,10 +334,10 @@ class MainActivity : Activity() {
         statusTableContainer.addView(buildStatusHeader(), matchWidth())
         val catalog = AppCatalog(this)
         statuses.forEach { status ->
-            statusTableContainer.addView(
-                buildStatusRow(status, catalog.labelFor(status.packageName)),
-                matchWidth()
-            )
+            val row = buildStatusRow(status, catalog.labelFor(status.packageName))
+            row.tag = status.packageName
+            statusTableContainer.addView(row, matchWidth())
+            if (status.packageName == focusedPackage) row.requestFocus()
         }
     }
 
@@ -637,100 +644,74 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun applyNow() {
-        if (!::applyButton.isInitialized || !applyButton.isEnabled) return
+    private fun applyNow() = runCheck(repair = true)
+
+    private fun verifyNow() = runCheck(repair = false)
+
+    private fun runCheck(repair: Boolean) {
+        if (operationInProgress || pickerLoading) return
         val config = preferences.config
         operationInProgress = true
-        applyButton.isEnabled = false
-        verifyButton.isEnabled = false
-        applyButton.setText(R.string.connecting)
+        // Disabled TV buttons lose focus. Keep the selected button focusable
+        // and ignore repeated D-pad clicks until the operation finishes.
+        val button = if (repair) applyButton else verifyButton
+        button.setText(if (repair) R.string.connecting else R.string.verifying)
+        lockdownSwitch.isEnabled = false
         statusText.setText(R.string.connecting_to_adb)
         activityScope.launch {
-            val report = withContext(Dispatchers.IO) {
-                ProtectionEngine(this@MainActivity).apply(
-                    config = config,
-                    interactive = true
-                )
-            }
-            preferences.saveReport(
-                report = report,
-                currentManagedPackages = config.managedPackages(packageName)
-            )
-            if (report.connectionState == ConnectionState.CONNECTED) {
-                preferences.setupComplete = true
-                if (preferences.monitoringEnabled) {
-                    ProtectionService.start(
-                        this@MainActivity,
-                        authorizationConfirmed = true
-                    )
+            try {
+                val report = withContext(Dispatchers.IO) {
+                    val engine = ProtectionEngine(applicationContext)
+                    if (repair) engine.apply(config, interactive = true)
+                    else engine.verify(config, interactive = true)
                 }
-            } else if (report.connectionState == ConnectionState.AUTHORIZATION_REQUIRED) {
-                preferences.backgroundAuthorizationPaused = true
-                ProtectionService.stop(this@MainActivity)
+                preferences.saveReport(report, config.managedPackages(packageName))
+                if (repair && report.connectionState == ConnectionState.CONNECTED) {
+                    preferences.setupComplete = true
+                    preferences.backgroundAuthorizationPaused = false
+                    if (preferences.monitoringEnabled) {
+                        ProtectionService.start(
+                            this@MainActivity,
+                            appliedSuccessfully = report.complete && report.guardAvailable &&
+                                report.fullVerification && preferences.config == config
+                        )
+                    }
+                } else if (report.connectionState == ConnectionState.AUTHORIZATION_REQUIRED) {
+                    ProtectionService.stop(this@MainActivity)
+                }
+            } finally {
+                button.setText(if (repair) R.string.apply_now else R.string.verify_now)
+                operationInProgress = false
+                refreshState()
             }
-            applyButton.setText(R.string.apply_now)
-            applyButton.isEnabled = true
-            verifyButton.isEnabled = true
-            operationInProgress = false
-            refreshState()
         }
     }
 
-    private fun verifyNow() {
-        if (!::verifyButton.isInitialized || !verifyButton.isEnabled) return
-        val config = preferences.config
-        operationInProgress = true
-        applyButton.isEnabled = false
-        verifyButton.isEnabled = false
-        verifyButton.setText(R.string.verifying)
-        statusText.setText(R.string.connecting_to_adb)
+    private fun openPicker(show: suspend () -> Unit) {
+        if (pickerLoading || operationInProgress) return
+        pickerLoading = true
         activityScope.launch {
-            val report = withContext(Dispatchers.IO) {
-                ProtectionEngine(this@MainActivity).verify(
-                    config = config,
-                    interactive = true
-                )
+            try {
+                show()
+            } finally {
+                pickerLoading = false
             }
-            preferences.saveReport(
-                report = report,
-                currentManagedPackages = config.managedPackages(packageName)
-            )
-            if (report.connectionState == ConnectionState.CONNECTED) {
-                preferences.backgroundAuthorizationPaused = false
-            } else if (report.connectionState == ConnectionState.AUTHORIZATION_REQUIRED) {
-                preferences.backgroundAuthorizationPaused = true
-                ProtectionService.stop(this@MainActivity)
-            }
-            verifyButton.setText(R.string.verify_now)
-            verifyButton.isEnabled = true
-            applyButton.isEnabled = true
-            operationInProgress = false
-            refreshState()
         }
     }
 
     private fun showAppPicker() {
-        activityScope.launch {
+        openPicker {
             val current = preferences.additionalPackages
             val oemProtected = preferences.oemProtectedPackages
             val entries = withContext(Dispatchers.IO) {
                 val installed = AppCatalog(this@MainActivity).installedApps()
                 val protectedPackages = current + oemProtected
-                val missing = protectedPackages
-                    .filterNot { selected -> installed.any { it.packageName == selected } }
-                    .map { AppEntry(it, "$it (not installed)", systemApp = false) }
-                (installed + missing)
-                    .distinctBy(AppEntry::packageName)
-                    .withIndex()
-                    .sortedWith(
-                        compareBy<IndexedValue<AppEntry>>(
-                            {
-                                if (it.value.packageName in protectedPackages) 0 else 1
-                            },
-                            { it.index }
-                        )
-                    )
-                    .map(IndexedValue<AppEntry>::value)
+                val installedNames = installed.mapTo(hashSetOf(), AppEntry::packageName)
+                val missing = (protectedPackages - installedNames).map {
+                    AppEntry(it, "$it (not installed)", systemApp = false)
+                }
+                val (protected, other) = installed.partition { it.packageName in protectedPackages }
+                protected + missing + other
             }
             val checked = BooleanArray(entries.size) {
                 entries[it].packageName in current ||
@@ -778,7 +759,7 @@ class MainActivity : Activity() {
     }
 
     private fun showVpnPicker() {
-        activityScope.launch {
+        openPicker {
             val vpnApps = withContext(Dispatchers.IO) {
                 AppCatalog(this@MainActivity).vpnApps()
             }
@@ -823,24 +804,10 @@ class MainActivity : Activity() {
                 .setView(listView)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Save") { _, _ ->
-                    when (selected) {
-                        0 -> {
-                            preferences.manageAlwaysOnVpn = false
-                            preferences.alwaysOnVpnPackage = null
-                            preferences.vpnLockdown = false
-                        }
-                        1 -> {
-                            preferences.manageAlwaysOnVpn = true
-                            preferences.alwaysOnVpnPackage = null
-                            preferences.vpnLockdown = false
-                        }
-                        else -> {
-                            val vpn = vpnApps.getOrNull(selected - 2)
-                                ?: return@setPositiveButton
-                            preferences.manageAlwaysOnVpn = true
-                            preferences.alwaysOnVpnPackage = vpn.packageName
-                        }
-                    }
+                    val vpn = if (selected >= 2) {
+                        vpnApps.getOrNull(selected - 2)?.packageName ?: return@setPositiveButton
+                    } else null
+                    preferences.selectVpn(manage = selected != 0, packageName = vpn)
                     refreshState()
                 }
                 .create()
@@ -925,6 +892,5 @@ class MainActivity : Activity() {
             "com.tcl.guard.action.PermissionManager"
         )
         const val STATUS_COLUMN_DP = 42
-        const val VISIBLE_STATUS_REFRESH_MS = 1_000L
     }
 }

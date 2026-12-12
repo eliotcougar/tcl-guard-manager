@@ -1,6 +1,7 @@
 package com.eliotcougar.tclcompanion
 
 import android.content.Context
+import android.content.SharedPreferences
 
 class ProtectionPreferences(context: Context) {
     private val storageContext =
@@ -40,19 +41,23 @@ class ProtectionPreferences(context: Context) {
             preferences.edit().putStringSet(KEY_PACKAGES, value.toSet()).apply()
         }
 
-    var manageAlwaysOnVpn: Boolean
+    val manageAlwaysOnVpn: Boolean
         get() = preferences.getBoolean(KEY_MANAGE_VPN, false)
-        set(value) {
-            preferences.edit().putBoolean(KEY_MANAGE_VPN, value).apply()
-        }
 
-    var alwaysOnVpnPackage: String?
+    val alwaysOnVpnPackage: String?
         get() = preferences.getString(KEY_VPN_PACKAGE, null)
-        set(value) {
-            preferences.edit().apply {
-                if (value == null) remove(KEY_VPN_PACKAGE) else putString(KEY_VPN_PACKAGE, value)
-            }.apply()
+
+    fun selectVpn(manage: Boolean, packageName: String?) {
+        // The background worker must never see an intermediate "clear VPN"
+        // selection while the picker is saving a new provider.
+        synchronized(configLock) {
+            preferences.edit()
+                .putBoolean(KEY_MANAGE_VPN, manage)
+                .putString(KEY_VPN_PACKAGE, packageName)
+                .putBoolean(KEY_VPN_LOCKDOWN, packageName != null && vpnLockdown)
+                .apply()
         }
+    }
 
     var vpnLockdown: Boolean
         get() = preferences.getBoolean(KEY_VPN_LOCKDOWN, false)
@@ -61,47 +66,47 @@ class ProtectionPreferences(context: Context) {
         }
 
     val config: ProtectionConfig
-        get() = ProtectionConfig(
-            additionalPackages = additionalPackages,
-            manageAlwaysOnVpn = manageAlwaysOnVpn,
-            alwaysOnVpnPackage = alwaysOnVpnPackage,
-            vpnLockdown = vpnLockdown
-        )
+        get() = synchronized(configLock) {
+            ProtectionConfig(
+                additionalPackages = additionalPackages,
+                manageAlwaysOnVpn = manageAlwaysOnVpn,
+                alwaysOnVpnPackage = alwaysOnVpnPackage,
+                vpnLockdown = vpnLockdown
+            )
+        }
 
-    var lastSummary: String
+    val lastSummary: String
         get() = preferences.getString(KEY_LAST_SUMMARY, "Not checked yet").orEmpty()
-        private set(value) {
-            preferences.edit().putString(KEY_LAST_SUMMARY, value).apply()
-        }
 
-    var lastCheckEpochMillis: Long
+    val lastIssues: String
+        get() = preferences.getString(KEY_LAST_ISSUES, "").orEmpty()
+
+    val lastCheckEpochMillis: Long
         get() = preferences.getLong(KEY_LAST_CHECK, 0L)
-        private set(value) {
-            preferences.edit().putLong(KEY_LAST_CHECK, value).apply()
-        }
 
-    var lastOemArchitecture: String
+    val lastOemArchitecture: String
         get() = preferences.getString(KEY_OEM_ARCHITECTURE, "Not detected").orEmpty()
-        private set(value) {
-            preferences.edit().putString(KEY_OEM_ARCHITECTURE, value).apply()
-        }
 
-    var lastFullVerificationEpochMillis: Long
+    val lastFullVerificationEpochMillis: Long
         get() = preferences.getLong(KEY_LAST_FULL_CHECK, 0L)
-        private set(value) {
-            preferences.edit().putLong(KEY_LAST_FULL_CHECK, value).apply()
+
+    fun observeReports(onChange: () -> Unit): () -> Unit {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_LAST_CHECK) onChange()
         }
+        preferences.registerOnSharedPreferenceChangeListener(listener)
+        // SharedPreferences holds weak references. The returned unsubscribe
+        // callback keeps the listener alive only while the screen is visible.
+        return { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     val lastFullVerificationAppStatuses: List<AppProtectionStatus>
         get() = AppStatusCodec.decode(
             preferences.getString(KEY_LAST_FULL_APP_STATUSES, "").orEmpty()
         )
 
-    var guardRestorationCount: Int
+    val guardRestorationCount: Int
         get() = preferences.getInt(KEY_GUARD_RESTORATIONS, 0)
-        private set(value) {
-            preferences.edit().putInt(KEY_GUARD_RESTORATIONS, value).apply()
-        }
 
     val oemProtectedPackages: Set<String>
         get() = preferences.getStringSet(KEY_OEM_PROTECTED_PACKAGES, emptySet())
@@ -116,10 +121,11 @@ class ProtectionPreferences(context: Context) {
     fun saveReport(
         report: ProtectionReport,
         currentManagedPackages: Set<String>
-    ) {
+    ) = synchronized(reportLock) {
         val checkedAt = System.currentTimeMillis()
         val editor = preferences.edit()
             .putString(KEY_LAST_SUMMARY, report.summary)
+            .putString(KEY_LAST_ISSUES, report.issues.take(3).joinToString("\n") { it.take(240) })
             .putString(KEY_OEM_ARCHITECTURE, report.oemArchitecture)
             .putLong(KEY_LAST_CHECK, checkedAt)
         val classification = GuardEntryClassifier.update(
@@ -156,6 +162,9 @@ class ProtectionPreferences(context: Context) {
     }
 
     private companion object {
+        val reportLock = Any()
+        val configLock = Any()
+        const val KEY_LAST_ISSUES = "last_issues"
         const val FILE_NAME = "protection"
         const val KEY_START_AT_BOOT = "start_at_boot"
         const val KEY_MONITORING_ENABLED = "monitoring_enabled"

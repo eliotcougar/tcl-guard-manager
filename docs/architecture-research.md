@@ -31,8 +31,9 @@ name and replacement value through a generic reflection setter. The
 
 This API replaces the whole in-memory list. The manager therefore requires a
 successful non-empty read, merges selected packages into the existing set,
-writes the complete set, and reads it back. It never creates a list from an
-empty or malformed dump.
+rereads the list just before replacement, then verifies every submitted
+entry, including the pre-existing ones. A single malformed entry blocks
+replacement even when other entries are valid.
 
 The Android 11 hardware bugreport also showed TGuard observing
 `content://com.tcl.config.ConfigProvider/TGuardMemoryManager`. TGuard 1.01
@@ -234,10 +235,13 @@ process killer. Its service is non-exported and returns no Binder. Its
 package-change receiver adds newly installed/replaced or newly enabled packages
 to an internal enable-list database.
 
-Version 0.3.x keeps selected packages enabled and, during an explicit Apply,
-issues `pm enable --user 0` as an experimental enrollment request. It verifies
-only Android's enabled state because the private controller database cannot be
-read. It never disables a package to force a state-change broadcast.
+Version 0.3.6 reads Android's disabled package list once per cycle for
+user 0 and checks exact `package:` lines for every managed app. Apply and
+monitoring issue `pm enable --user 0` only when a managed package is
+disabled, then check its state again. Changing a
+running app from its default state to explicitly enabled can terminate its
+process. The manager therefore skips speculative enrollment requests for
+already-enabled apps. The private controller database cannot be read.
 
 ## Runtime safety rules
 

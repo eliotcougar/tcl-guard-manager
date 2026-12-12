@@ -2,6 +2,7 @@ package com.eliotcougar.tclcompanion
 
 import android.content.Context
 import android.graphics.drawable.Drawable
+import android.util.LruCache
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -42,7 +43,7 @@ internal class AppSelectionAdapter(
     private val isSelected: (Int) -> Boolean
 ) : BaseAdapter() {
     private val inflater = LayoutInflater.from(context)
-    private val iconCache = mutableMapOf<String, Drawable?>()
+    private val iconCache = LruCache<String, Drawable>(32)
 
     override fun getCount(): Int = items.size
 
@@ -58,11 +59,11 @@ internal class AppSelectionAdapter(
         )) as CheckedTextView
         val item = getItem(position)
         row.text = item.displayText
-        row.contentDescription = item.displayText
+        row.contentDescription = row.text
         row.isChecked = isSelected(position)
         row.isActivated = row.isChecked
         row.isEnabled = !item.locked
-        row.checkMarkDrawable = choiceIndicator()
+        if (convertView == null) row.checkMarkDrawable = choiceIndicator()
         row.setCompoundDrawablesRelative(iconFor(item), null, null, null)
         return row
     }
@@ -85,7 +86,7 @@ internal class AppSelectionAdapter(
 
     private fun iconFor(item: AppSelectionItem): Drawable? {
         val cacheKey = item.packageName ?: "resource:${item.fallbackIconResource}"
-        return iconCache.getOrPut(cacheKey) {
+        return iconCache.get(cacheKey) ?: run {
             val drawable = item.packageName?.let { packageName ->
                 runCatching {
                     context.packageManager.getApplicationIcon(packageName)
@@ -94,6 +95,7 @@ internal class AppSelectionAdapter(
             drawable?.constantState?.newDrawable(context.resources)?.mutate()?.apply {
                 val size = (48 * context.resources.displayMetrics.density).toInt()
                 setBounds(0, 0, size, size)
+                iconCache.put(cacheKey, this)
             }
         }
     }

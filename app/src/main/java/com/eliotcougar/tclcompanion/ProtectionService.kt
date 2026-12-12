@@ -16,9 +16,11 @@ class ProtectionService : Service() {
     private val executor = Executors.newSingleThreadScheduledExecutor()
     private lateinit var preferences: ProtectionPreferences
     private var scheduledRun: ScheduledFuture<*>? = null
-    private var connectionFailureCount = 0
-    private var guardFailureCount = 0
-    private var fullCycleRequired = true
+    private val scheduleLock = Any()
+    private val engine by lazy { ProtectionEngine(this) }
+    private var notificationSummary: String? = null
+    private var cycles = ProtectionCyclePolicy()
+    @Volatile
     private var runOnce = false
 
     @Volatile
@@ -35,9 +37,11 @@ class ProtectionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Reassert foreground state for every explicit start request, including duplicate
         // LOCKED_BOOT_COMPLETED/BOOT_COMPLETED deliveries on vendor Android builds.
-        startInForeground(buildNotification(preferences.lastSummary))
+        val summary = preferences.lastSummary
+        startInForeground(buildNotification(summary))
+        notificationSummary = summary
         val requestedRunOnce = intent?.getBooleanExtra(EXTRA_RUN_ONCE, false) == true
-        runOnce = requestedRunOnce && !preferences.monitoringEnabled
+        runOnce = requestedRunOnce && preferences.startAtBootEnabled && !preferences.monitoringEnabled
         if (!preferences.setupComplete ||
             (!preferences.monitoringEnabled && !runOnce) ||
             preferences.backgroundAuthorizationPaused
@@ -45,7 +49,19 @@ class ProtectionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        schedule(delayMillis = 0)
+        synchronized(scheduleLock) {
+            if (intent?.hasExtra(EXTRA_APPLY_VERIFIED) == true) {
+                // A manual Apply already performed the full check. Supersede
+                // any older worker, including an earlier backoff or failure.
+                val verified = intent.getBooleanExtra(EXTRA_APPLY_VERIFIED, false)
+                cycles = ProtectionCyclePolicy(verifiedByApply = verified)
+                schedule(ProtectionCyclePolicy.MONITOR_INTERVAL_MS)
+            } else if (scheduledRun == null) {
+                // Duplicate boot broadcasts and activity opens must not
+                // restart a running cycle or reset its retry timer.
+                schedule(delayMillis = 0)
+            }
+        }
         return if (preferences.monitoringEnabled) START_STICKY else START_NOT_STICKY
     }
 
@@ -61,76 +77,51 @@ class ProtectionService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    // Called under scheduleLock. The policy identity also identifies the
+    // generation of work that is allowed to publish and schedule a follow-up.
     private fun schedule(delayMillis: Long) {
         if (destroyed) return
-        synchronized(scheduleLock) {
-            scheduledRun?.cancel(false)
-            scheduledRun = executor.schedule(
-                ::runProtectionCycle,
-                delayMillis,
-                TimeUnit.MILLISECONDS
-            )
-        }
+        val policy = cycles
+        scheduledRun?.cancel(false)
+        scheduledRun = executor.schedule(
+            { runProtectionCycle(policy) }, delayMillis, TimeUnit.MILLISECONDS
+        )
     }
 
-    private fun runProtectionCycle() {
-        if (destroyed || (!preferences.monitoringEnabled && !runOnce)) {
-            stopSelf()
-            return
-        }
-        val engine = ProtectionEngine(this)
-        val wasFullCycle = fullCycleRequired
-        val report = if (wasFullCycle) {
-            engine.apply(config = preferences.config, interactive = false)
-                .also {
-                    if (it.connectionState == ConnectionState.CONNECTED) {
-                        fullCycleRequired = false
-                    }
-                }
-        } else {
-            engine.monitorGuard(config = preferences.config)
-        }
-        preferences.saveReport(
-            report = report,
-            currentManagedPackages = preferences.config.managedPackages(packageName)
-        )
-        updateNotification(report.summary)
-
-        // An unauthorized connection creates a system RSA dialog. Do not keep
-        // creating dialogs in the background; the user can resume with the
-        // explicit Apply action in MainActivity.
-        if (report.connectionState == ConnectionState.AUTHORIZATION_REQUIRED) {
-            preferences.backgroundAuthorizationPaused = true
-            stopSelf()
-            return
-        }
-
-        if (runOnce &&
-            report.connectionState == ConnectionState.CONNECTED &&
-            report.guardAvailable
+    private fun runProtectionCycle(policy: ProtectionCyclePolicy) {
+        if (destroyed) return
+        if (preferences.backgroundAuthorizationPaused ||
+            (!preferences.monitoringEnabled && !(runOnce && preferences.startAtBootEnabled))
         ) {
             stopSelf()
             return
         }
-
-        val nextDelay = when {
-            report.connectionState != ConnectionState.CONNECTED -> {
-                connectionFailureCount = (connectionFailureCount + 1).coerceAtMost(5)
-                guardFailureCount = 0
-                CONNECTION_RETRY_DELAYS_MS[connectionFailureCount - 1]
-            }
-            !report.guardAvailable -> {
-                connectionFailureCount = 0
-                guardFailureCount = (guardFailureCount + 1).coerceAtMost(5)
-                GUARD_RETRY_DELAYS_MS[guardFailureCount - 1]
-            }
-            else -> {
-                connectionFailureCount = 0
-                guardFailureCount = 0
-                MONITOR_INTERVAL_MS
-            }
+        val config = preferences.config
+        val report = if (policy.fullCycleRequired) {
+            engine.apply(config = config, interactive = false)
+        } else {
+            engine.monitorGuard(config = config)
         }
-        schedule(nextDelay)
+        synchronized(scheduleLock) {
+            if (destroyed || policy !== cycles) return
+            if (config != preferences.config) {
+                schedule(0)
+                return
+            }
+            preferences.saveReport(
+                report = report,
+                currentManagedPackages = config.managedPackages(packageName)
+            )
+            if (notificationSummary != report.summary) {
+                startInForeground(buildNotification(report.summary))
+                notificationSummary = report.summary
+            }
+            val nextDelay = policy.nextDelayMillis(report, runOnce)
+            if (nextDelay == null) {
+                scheduledRun = null
+                stopSelf()
+            } else schedule(nextDelay)
+        }
     }
 
     private fun buildNotification(
@@ -178,31 +169,19 @@ class ProtectionService : Service() {
         }
     }
 
-    private fun updateNotification(summary: String) {
-        startInForeground(buildNotification(summary))
-    }
-
     companion object {
         private const val NOTIFICATION_ID = 1001
-        private const val MONITOR_INTERVAL_MS = 15_000L
         private const val EXTRA_RUN_ONCE = "run_once"
-        private val CONNECTION_RETRY_DELAYS_MS =
-            longArrayOf(15_000L, 30_000L, 60_000L, 120_000L, 300_000L)
-        private val GUARD_RETRY_DELAYS_MS =
-            longArrayOf(2_000L, 5_000L, 10_000L, 30_000L, 60_000L)
 
-        private val scheduleLock = Any()
+        private const val EXTRA_APPLY_VERIFIED = "apply_verified"
 
         fun start(
             context: Context,
-            authorizationConfirmed: Boolean = false,
-            runOnce: Boolean = false
+            runOnce: Boolean = false,
+            appliedSuccessfully: Boolean? = null
         ) {
             val preferences = ProtectionPreferences(context)
-            if (authorizationConfirmed) {
-                preferences.backgroundAuthorizationPaused = false
-            }
-            if ((!preferences.monitoringEnabled && !runOnce) ||
+            if ((!preferences.monitoringEnabled && !(runOnce && preferences.startAtBootEnabled)) ||
                 !preferences.setupComplete
             ) {
                 return
@@ -210,6 +189,7 @@ class ProtectionService : Service() {
             if (preferences.backgroundAuthorizationPaused) return
             val intent = Intent(context, ProtectionService::class.java)
                 .putExtra(EXTRA_RUN_ONCE, runOnce)
+            if (appliedSuccessfully != null) intent.putExtra(EXTRA_APPLY_VERIFIED, appliedSuccessfully)
             if (Build.VERSION.SDK_INT >= 26) {
                 context.startForegroundService(intent)
             } else {

@@ -16,9 +16,10 @@ internal object BootStartPolicy {
         event: BootEvent,
         setupComplete: Boolean,
         startEarlyAtBoot: Boolean,
-        monitorContinuously: Boolean
+        monitorContinuously: Boolean,
+        authorizationPaused: Boolean = false
     ): BootStartDecision {
-        if (!setupComplete) {
+        if (!setupComplete || authorizationPaused) {
             return BootStartDecision(shouldStart = false, runOnce = false)
         }
         val shouldStart = when (event) {

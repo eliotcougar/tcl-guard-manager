@@ -3,6 +3,7 @@ package com.eliotcougar.tclcompanion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -104,6 +105,70 @@ class TclProtectionProtocolTest {
         )
 
         assertTrue(snapshot == null)
+    }
+
+    @Test
+    fun appBootPolicyRejectsAmbiguousOrMalformedNestedListsBeforeMutation() {
+        val white = """"serviceStartForegroundWhiteList":{"packageName":["com.vendor.keep"]}"""
+        val black = """"serviceStartForegroundBlackList":{"packageName":[]}"""
+        listOf(
+            """[{"serviceStartForegroundWhiteList":{"packageName":"com.vendor.keep"}}]""",
+            """[{"serviceStartForegroundBlackList":{"packageName":null}}]""",
+            """[{"serviceStartForegroundBlackList":"unexpected"}]""",
+            """[{"serviceStartForegroundWhiteList":{}}]""",
+            """[{$white,"procWhiteList":{"packageName":[12]}}]""",
+            """[{$white,"procWhiteList":[]}]""",
+            """[{$white,$black}]""",
+            """[{$white},{$black}]""",
+            """[{$white}][]"""
+        ).forEach { content ->
+            assertNull(content, TclProtectionProtocol.parseAppBootPolicyContent(
+                TclProtectionProtocol.LEGACY_CONFIG_AUTHORITY, content
+            ))
+        }
+    }
+
+    @Test
+    fun processPolicyRequiresDistinctRecognizedStringLists() {
+        val block = """{"name":"standbyProcessBlackList","value":["com.example.vpn"]}"""
+        listOf(
+            """[{"name":"standbyProcessBlackList","value":"com.example.vpn"}]""",
+            """[{"name":"standbyProcessBlackList","value":["com.example.vpn",null]}]""",
+            """[$block,{"name":"standbyWakeLockBlackList","value":{}}]""",
+            """[$block,{"name":"standbyWakeLockBlackList"}]""",
+            """[$block,$block]""",
+            """[{"name":"unknown","value":[]}]""",
+            """[$block,null]""",
+            """[$block] trailing text""",
+            "[]"
+        ).forEach { content ->
+            assertNull(content, TclProtectionProtocol.parseConfigContent(
+                TclProtectionProtocol.STANDBY_PROCESS,
+                TclProtectionProtocol.MODERN_CONFIG_AUTHORITY,
+                content
+            ))
+        }
+        assertNotNull(TclProtectionProtocol.parseConfigContent(
+            TclProtectionProtocol.STANDBY_PROCESS,
+            TclProtectionProtocol.MODERN_CONFIG_AUTHORITY,
+            """[$block,{"name":"unknown","value":{"preserved":true}}]"""
+        ))
+    }
+
+    @Test
+    fun providerMustReturnAndUpdateExactlyOneRow() {
+        val row = """Row: 0 project_id=1, config_content=[{"name":"KillWhiteList","value":[]}]"""
+        val appBoot = """Row: 0 project_id=1, config_content=[{"serviceStartForegroundBlackList":{"packageName":[]}}]"""
+        assertNull(TclProtectionProtocol.parseConfig(
+            TclProtectionProtocol.TGUARD_MEMORY_MANAGER, "$row\n$row"
+        ))
+        assertNull(TclProtectionProtocol.parseAppBootPolicy(
+            TclProtectionProtocol.LEGACY_CONFIG_AUTHORITY, "$appBoot\n$appBoot"
+        ))
+        assertTrue(TclProtectionProtocol.isContentUpdateSuccessful("Updated 1 row(s)."))
+        assertFalse(TclProtectionProtocol.isContentUpdateSuccessful("Updated 2 row(s)."))
+        assertFalse(TclProtectionProtocol.isContentUpdateSuccessful("Updated 0 row(s)."))
+        assertFalse(TclProtectionProtocol.isContentUpdateSuccessful("Updated 1 row(s).\nError"))
     }
 
     @Test
@@ -263,6 +328,31 @@ class TclProtectionProtocolTest {
         assertTrue(snapshot.isCompanionProtected(COMPANION)!!)
         assertTrue("com.example.blocked" in snapshot.encoded())
         assertTrue("\"unknown\"" in snapshot.encoded())
+    }
+
+    @Test
+    fun startupVerificationRejectsLostOemEntriesAndMissingLists() {
+        fun parse(foreground: String, process: String = "") =
+            TclProtectionProtocol.parseAppBootPolicyContent(
+                "test", """[{"serviceStartForegroundWhiteList":{"packageName":[$foreground]}$process}]"""
+            )!!
+        val proc = ""","procWhiteList":{"packageName":["com.oem.keep"]}"""
+        val expected = parse(""""com.oem.keep","$COMPANION"""", proc)
+        assertTrue(expected.retainsPolicy(expected))
+        assertFalse(parse(""""$COMPANION"""", proc).retainsPolicy(expected))
+        assertFalse(parse(""""com.oem.keep","$COMPANION"""").retainsPolicy(expected))
+    }
+
+    @Test
+    fun unsupportedVersionNumbersAreNeverTruncatedOrWrapped() {
+        listOf("1.4" to 0, "1" to 512, "2147483647" to 511, "4294967296" to 0).forEach { (major, minor) ->
+            val snapshot = TclProtectionProtocol.parseAppBootPolicyContent(
+                "test", """[{"version":$major,"subVersion":$minor,"serviceStartForegroundBlackList":{"packageName":[]}}]"""
+            )!!
+            val before = snapshot.encoded()
+            assertFalse(snapshot.advanceDynamicVersion())
+            assertEquals(before, snapshot.encoded())
+        }
     }
 
     private companion object {

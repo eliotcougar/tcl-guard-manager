@@ -15,9 +15,9 @@ internal class DirectTclConfigProtection(
     private val resolver = context.contentResolver
     private val companionPackage = context.packageName
 
-    fun apply(config: ProtectionConfig): Result {
+    fun apply(config: ProtectionConfig): Result = synchronized(TclProtectionProtocol.writeLock) {
         val startedAt = SystemClock.elapsedRealtime()
-        val packages = config.managedPackages(companionPackage)
+        val packages = config.managedPackages(companionPackage).filterTo(linkedSetOf(), GuardProtocol::isValidPackageName)
         val configPolicies = CONFIG_SPECS.associate { spec ->
             spec.module to protectConfig(spec, packages)
         }
@@ -28,7 +28,7 @@ internal class DirectTclConfigProtection(
             elapsedMillis = SystemClock.elapsedRealtime() - startedAt
         )
         Log.i(TAG, result.logMessage())
-        return result
+        result
     }
 
     private fun protectConfig(
@@ -40,21 +40,23 @@ internal class DirectTclConfigProtection(
             val changed = snapshot.protect(packages)
             if (changed) {
                 val rows = update(snapshot.uri, snapshot.encoded())
-                if (rows <= 0) {
+                if (rows != 1) {
                     return ModuleResult.failed(
                         authority,
                         "provider update changed $rows rows"
                     )
                 }
             }
-            val verified = queryConfig(snapshot.spec, authority)
+            val verified = if (changed) queryConfig(snapshot.spec, authority) else snapshot
             val missing = packages.filterNot { verified?.isProtected(it) == true }
-            return if (missing.isEmpty()) {
-                ModuleResult.applied(authority, changed)
+            return if (verified != null && missing.isEmpty() &&
+                (!changed || verified.protectedPackages().containsAll(snapshot.protectedPackages()))
+            ) {
+                ModuleResult.applied(authority, changed, verified)
             } else {
                 ModuleResult.failed(
                     authority,
-                    "missing ${missing.joinToString()}"
+                    if (missing.isEmpty()) "lost OEM entries" else "missing ${missing.joinToString()}"
                 )
             }
         }
@@ -74,7 +76,7 @@ internal class DirectTclConfigProtection(
             if (changed) {
                 val versionAdvanced = snapshot.advanceDynamicVersion()
                 val rows = update(snapshot.uri, snapshot.encoded())
-                if (rows <= 0) {
+                if (rows != 1) {
                     return ModuleResult.failed(
                         authority,
                         "provider update changed $rows rows"
@@ -89,11 +91,11 @@ internal class DirectTclConfigProtection(
                     )
                 }
             }
-            val verified = queryAppBootPolicy(authority)
-            return if (
-                verified?.arePackagesProtected(packages) == true
+            val verified = if (changed) queryAppBootPolicy(authority) else snapshot
+            return if (verified?.arePackagesProtected(packages) == true &&
+                (!changed || verified.retainsPolicy(snapshot))
             ) {
-                ModuleResult.applied(authority, changed)
+                ModuleResult.applied(authority, changed, verified)
             } else {
                 ModuleResult.failed(authority, "verification failed")
             }
@@ -129,7 +131,7 @@ internal class DirectTclConfigProtection(
                 null
             )?.use { cursor ->
                 val contentColumn = cursor.getColumnIndex("config_content")
-                if (contentColumn < 0 || !cursor.moveToFirst()) {
+                if (contentColumn < 0 || cursor.count != 1 || !cursor.moveToFirst()) {
                     null
                 } else {
                     cursor.getString(contentColumn)
@@ -159,6 +161,12 @@ internal class DirectTclConfigProtection(
         val appBoot: ModuleResult,
         val elapsedMillis: Long
     ) {
+        val changed: Boolean
+            get() = appBoot.changed || configPolicies.values.any { it.changed }
+
+        fun verifiedPolicies(): Map<String, TclProtectionProtocol.PolicySnapshot> =
+            (configPolicies.values + appBoot).mapNotNull { it.verified }.associateBy { it.uri }
+
         fun logMessage(): String {
             val configs = configPolicies.entries.joinToString("; ") {
                 "${it.key}=${it.value.description}"
@@ -173,10 +181,16 @@ internal class DirectTclConfigProtection(
         val success: Boolean,
         val changed: Boolean,
         val authority: String?,
-        val description: String
+        val description: String,
+        val verified: TclProtectionProtocol.PolicySnapshot? = null
     ) {
         companion object {
-            fun applied(authority: String, changed: Boolean) = ModuleResult(
+            fun applied(
+                authority: String,
+                changed: Boolean,
+                verified: TclProtectionProtocol.PolicySnapshot
+            ) = ModuleResult(
+                verified = verified,
                 available = true,
                 success = true,
                 changed = changed,
@@ -228,37 +242,41 @@ internal object EarlyProtectionBurst {
     private var lastBurstStartedAt = 0L
     private var lastConfig: ProtectionConfig? = null
 
-    fun start(
-        context: Context,
-        config: ProtectionConfig,
-        synchronousFirstAttempt: Boolean
-    ) {
+    // Boot broadcasts run on the main thread. Queue the first attempt
+    // immediately, but never delay foreground promotion on a vendor query.
+    fun startAtBoot(context: Context, config: ProtectionConfig) {
         val now = SystemClock.elapsedRealtime()
         synchronized(lock) {
-            if (
-                config == lastConfig &&
-                now - lastBurstStartedAt < BURST_COALESCE_MS
-            ) {
-                return
-            }
+            if (isBootBurstActive(config, now)) return
             lastBurstStartedAt = now
             lastConfig = config
         }
-        val applicationContext = context.applicationContext ?: context
-        val direct = DirectTclConfigProtection(applicationContext)
-        if (synchronousFirstAttempt) {
-            direct.apply(config)
-        }
+        val app = context.applicationContext ?: context
+        val preferences = ProtectionPreferences(app)
+        val direct = DirectTclConfigProtection(app)
         RETRY_DELAYS_MS.forEach { delay ->
             executor.schedule(
-                { direct.apply(config) },
+                {
+                    if (preferences.setupComplete && preferences.startAtBootEnabled &&
+                        !preferences.backgroundAuthorizationPaused && config == preferences.config
+                    ) {
+                        direct.apply(config)
+                    }
+                },
                 delay,
                 TimeUnit.MILLISECONDS
             )
         }
     }
 
+    fun isBootBurstActive(
+        config: ProtectionConfig,
+        now: Long = SystemClock.elapsedRealtime()
+    ): Boolean = synchronized(lock) {
+        config == lastConfig && now - lastBurstStartedAt < BURST_COALESCE_MS
+    }
+
     private const val BURST_COALESCE_MS = 3_000L
     private val RETRY_DELAYS_MS =
-        longArrayOf(75L, 175L, 350L, 650L, 1_050L, 1_650L, 2_250L)
+        longArrayOf(0L, 75L, 175L, 350L, 650L, 1_050L, 1_650L, 2_250L)
 }

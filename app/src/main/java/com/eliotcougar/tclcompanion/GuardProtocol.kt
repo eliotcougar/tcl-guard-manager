@@ -9,12 +9,19 @@ internal object GuardProtocol {
     fun isValidPackageName(packageName: String): Boolean =
         packageName.matches(packageNamePattern)
 
-    fun parseKillWhitelist(output: String): LinkedHashSet<String> =
-        output.lineSequence().mapNotNull { line ->
-            val trimmed = line.trim()
-            if (!trimmed.startsWith("KillWhiteList:")) return@mapNotNull null
-            trimmed.substringAfter(':').trim().takeIf(::isValidPackageName)
-        }.toCollection(linkedSetOf())
+    // The set command replaces the entire live list. Even a single
+    // unreadable entry makes the rest of that dump unsafe to merge.
+    fun parseKillWhitelist(output: String): LinkedHashSet<String> {
+        val packages = linkedSetOf<String>()
+        for (line in output.lineSequence()) {
+            val entry = line.trim()
+            if (!entry.startsWith("KillWhiteList:")) continue
+            val packageName = entry.substringAfter(':').trim()
+            if (!isValidPackageName(packageName)) return linkedSetOf()
+            packages += packageName
+        }
+        return packages
+    }
 
     fun mergeWhitelist(
         current: Collection<String>,
@@ -27,30 +34,49 @@ internal object GuardProtocol {
     fun setWhitelistCommand(packages: Collection<String>): String =
         "$DUMP_COMMAND mKillWhiteList ${packages.joinToString(",")}"
 
+    private val appOpRecord = Regex(
+        """(?:^|\s)([a-zA-Z0-9_]+):\s*([a-zA-Z_]+)(?=[;\s]|$)"""
+    )
+
+    fun appOpMode(output: String, operation: String): String? =
+        appOpRecord.findAll(output).firstOrNull {
+            it.groupValues[1].equals(operation, ignoreCase = true)
+        }?.groupValues?.get(2)
+
     fun isAppOpAllowed(output: String, operation: String): Boolean =
-        output.lineSequence().any { line ->
-            line.contains(operation, ignoreCase = true) &&
-                Regex("""\ballow\b""", RegexOption.IGNORE_CASE).containsMatchIn(line)
-        }
+        appOpMode(output, operation).equals("allow", ignoreCase = true)
 
-    fun hasAppOp(output: String, operation: String): Boolean =
-        output.lineSequence().any { line ->
-            line.contains(operation, ignoreCase = true)
+    // The except-idle list alone is not a full device-idle exemption.
+    fun idleExemptions(output: String): Set<String> = buildSet {
+        for (line in output.lineSequence()) {
+            val fields = line.trim().removeSurrounding("[", "]").split(',')
+            when (fields.first()) {
+                "system-excidle" -> continue
+                "system", "user" -> fields.getOrNull(1)?.trim()?.let(::add)
+                else -> fields.map(String::trim).filterTo(this, ::isValidPackageName)
+            }
         }
-
-    fun containsPackage(output: String, packageName: String): Boolean {
-        val pattern = Regex("""(?:^|[,\s\[])${Regex.escape(packageName)}(?:$|[,\s\]])""")
-        return output.lineSequence().any(pattern::containsMatchIn)
     }
 
-    fun isProcessRunning(output: String, packageName: String): Boolean =
-        output.lineSequence().any { line ->
-            val processName = line.trim()
-                .split(Regex("""\s+"""))
-                .lastOrNull()
-                .orEmpty()
-            processName == packageName || processName.startsWith("$packageName:")
+    fun listedPackages(output: String): Set<String>? {
+        val packages = mutableSetOf<String>()
+        for (line in output.lineSequence().map(String::trim).filter(String::isNotEmpty)) {
+            if (!line.startsWith("package:")) return null
+            val name = line.removePrefix("package:")
+            if (name.isEmpty() || name.any(Char::isWhitespace)) return null
+            packages += name
         }
+        return packages
+    }
+
+    fun runningPackages(output: String): Set<String> = buildSet {
+        for (line in output.lineSequence()) {
+            val trimmed = line.trimEnd()
+            val start = trimmed.indexOfLast(Char::isWhitespace) + 1
+            val name = trimmed.substring(start).substringBefore(':')
+            if (name.isNotEmpty()) add(name)
+        }
+    }
 
     fun isSettingValue(output: String, expected: String): Boolean =
         output.trim() == expected

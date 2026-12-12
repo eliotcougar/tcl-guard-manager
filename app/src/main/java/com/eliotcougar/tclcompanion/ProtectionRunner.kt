@@ -12,145 +12,84 @@ internal class ProtectionRunner(
     fun apply(
         config: ProtectionConfig,
         shell: (String) -> ShellResult
-    ): ProtectionReport {
-        val details = mutableListOf<String>()
-        val failures = mutableListOf<String>()
-        val installedPackages = resolveInstalledPackages(config, failures)
-        val capabilities = detectCapabilities(shell)
-
-        details += "Detected OEM architecture: ${capabilities.label}"
-        val guardResult = ensureOemProtection(installedPackages, capabilities, shell)
-        details += guardResult.message
-        if (!guardResult.success) failures += guardResult.message
-        val appBootResult = ensureAppBootPolicy(
-            installedPackages,
-            capabilities,
-            shell
-        )
-        details += appBootResult.message
-        if (appBootResult.applicable && !appBootResult.success) {
-            failures += appBootResult.message
-        }
-
-        installedPackages.forEach { packageName ->
-            applyBootPermissions(
-                packageName,
-                capabilities,
-                shell,
-                details,
-                failures
-            )
-            applyDeviceIdleExemption(packageName, shell, details, failures)
-        }
-        applyAppStateController(
-            packages = installedPackages,
-            capabilities = capabilities,
-            requestEnrollment = true,
-            shell = shell,
-            details = details,
-            failures = failures
-        )
-
-        if (config.manageAlwaysOnVpn) {
-            applyAlwaysOnVpn(config, shell, details, failures)
-        } else {
-            details += "Always-on VPN left unchanged"
-        }
-
-        prependManagedPackages(installedPackages, details)
-        failures.filterNot(details::contains).forEach(details::add)
-        val complete = failures.isEmpty()
-        return ProtectionReport(
-            connectionState = ConnectionState.CONNECTED,
-            complete = complete,
-            guardAvailable = guardResult.available,
-            guardChanged = guardResult.changed,
-            summary = if (complete) {
-                "All available protections verified (${capabilities.label})"
-            } else {
-                "Protection applied with ${failures.distinct().size} issue(s)"
-            },
-            details = details.distinct(),
-            fullVerification = true,
-            observedGuardPackages = guardResult.observedPackages,
-            appStatuses = readAppStatuses(
-                installedPackages,
-                guardResult,
-                capabilities,
-                shell
-            ),
-            oemArchitecture = capabilities.label
-        )
-    }
+    ): ProtectionReport = fullCycle(config, shell, repair = true)
 
     fun verify(
         config: ProtectionConfig,
         shell: (String) -> ShellResult
+    ): ProtectionReport = fullCycle(config, shell, repair = false)
+
+    private fun fullCycle(
+        config: ProtectionConfig,
+        shell: (String) -> ShellResult,
+        repair: Boolean
     ): ProtectionReport {
         val details = mutableListOf<String>()
         val failures = mutableListOf<String>()
-        val installedPackages = resolveInstalledPackages(config, failures)
+        val packages = resolveInstalledPackages(config, failures)
         val capabilities = detectCapabilities(shell)
 
         details += "Detected OEM architecture: ${capabilities.label}"
-        val guardResult = verifyOemProtection(installedPackages, capabilities)
-        details += guardResult.message
-        if (!guardResult.success) failures += guardResult.message
-        val appBootResult = verifyAppBootPolicy(
-            installedPackages,
-            capabilities
-        )
-        details += appBootResult.message
-        if (appBootResult.applicable && !appBootResult.success) {
-            failures += appBootResult.message
-        }
-
-        installedPackages.forEach { packageName ->
-            verifyBootPermissions(
-                packageName,
-                capabilities,
-                shell,
-                details,
-                failures
-            )
-            verifyDeviceIdleExemption(packageName, shell, details, failures)
-        }
-        verifyAppStateController(
-            packages = installedPackages,
-            capabilities = capabilities,
-            shell = shell,
-            details = details,
-            failures = failures
-        )
-
-        if (config.manageAlwaysOnVpn) {
-            verifyAlwaysOnVpn(config, shell, details, failures)
+        val guard = if (repair) {
+            ensureOemProtection(packages, capabilities, shell)
         } else {
-            details += "Always-on VPN is not managed"
+            verifyOemProtection(packages, capabilities)
         }
+        details += guard.message
+        if (!guard.success) failures += guard.message
+        val appBoot = if (repair) {
+            ensureAppBootPolicy(packages, capabilities, shell)
+        } else {
+            verifyAppBootPolicy(packages, capabilities)
+        }
+        details += appBoot.message
+        if (appBoot.applicable && !appBoot.success) failures += appBoot.message
 
-        prependManagedPackages(installedPackages, details)
-        failures.filterNot(details::contains).forEach(details::add)
+        // A disabled app can hide its receivers and VPN service. Restore it
+        // before asking PackageManager which components are available.
+        if (capabilities.appStateController) {
+            checkPackageStates(packages, repair, shell, details, failures)
+        }
+        val permissions = packages.associateWith {
+            checkStartPermissions(it, capabilities, repair, shell, details, failures)
+        }
+        val exemptions = checkBatteryExemptions(packages, repair, shell, details, failures)
+        val selectedVpn = checkAlwaysOnVpn(config, repair, shell, details, failures)
+        val processes = shell("ps -A").takeIf { it.exitCode == 0 }
+            ?.let { GuardProtocol.runningPackages(it.output) }.orEmpty()
+        // Build the table from the same final reads that determined success.
+        val statuses = packages.sorted().map { name ->
+            val start = permissions.getValue(name)
+            AppProtectionStatus(
+                packageName = name,
+                running = state(name in processes),
+                killWhitelist = if (guard.applicable) state(name in guard.effectivePackages)
+                    else ProtectionState.NOT_APPLICABLE,
+                bootPermission = start.boot,
+                associationPermission = start.association,
+                batteryExemption = state(name in exemptions),
+                alwaysOnVpn = if (name == selectedVpn) ProtectionState.ACTIVE
+                    else ProtectionState.NOT_APPLICABLE
+            )
+        }
+        prependManagedPackages(packages, details)
         val issueCount = failures.distinct().size
         return ProtectionReport(
             connectionState = ConnectionState.CONNECTED,
             complete = issueCount == 0,
-            guardAvailable = guardResult.available,
-            guardChanged = false,
-            summary = if (issueCount == 0) {
-                "All available protections are active (${capabilities.label})"
-            } else {
-                "Verification found $issueCount issue(s)"
+            guardAvailable = guard.available,
+            guardChanged = guard.changed || appBoot.changed,
+            summary = when {
+                issueCount == 0 && repair -> "All available protections verified (${capabilities.label})"
+                issueCount == 0 -> "All available protections are active (${capabilities.label})"
+                repair -> "Protection applied with $issueCount issue(s)"
+                else -> "Verification found $issueCount issue(s)"
             },
-            details = details.distinct(),
+            details = (details + failures).distinct(),
+            issues = failures.distinct(),
             fullVerification = true,
-            observedGuardPackages = guardResult.observedPackages,
-            appStatuses = readAppStatuses(
-                installedPackages,
-                guardResult,
-                capabilities,
-                shell
-            ),
+            observedGuardPackages = guard.observedPackages,
+            appStatuses = statuses,
             oemArchitecture = capabilities.label
         )
     }
@@ -158,11 +97,17 @@ internal class ProtectionRunner(
     fun monitorGuard(
         config: ProtectionConfig,
         shell: (String) -> ShellResult
+    ): ProtectionReport = monitorGuard(config, emptyMap(), shell)
+
+    fun monitorGuard(
+        config: ProtectionConfig,
+        directReads: Map<String, TclProtectionProtocol.PolicySnapshot>,
+        shell: (String) -> ShellResult
     ): ProtectionReport {
         val failures = mutableListOf<String>()
         val details = mutableListOf<String>()
         val installedPackages = resolveInstalledPackages(config, failures)
-        val capabilities = detectCapabilities(shell)
+        val capabilities = detectCapabilities(shell, monitoring = true, directReads = directReads)
         val guardResult = ensureOemProtection(installedPackages, capabilities, shell)
         details += guardResult.message
         if (!guardResult.success) failures += guardResult.message
@@ -175,25 +120,21 @@ internal class ProtectionRunner(
         if (appBootResult.applicable && !appBootResult.success) {
             failures += appBootResult.message
         }
-        applyAppStateController(
-            packages = installedPackages,
-            capabilities = capabilities,
-            requestEnrollment = false,
-            shell = shell,
-            details = details,
-            failures = failures
-        )
+        if (capabilities.appStateController) {
+            checkPackageStates(installedPackages, true, shell, details, failures)
+        }
         return ProtectionReport(
             connectionState = ConnectionState.CONNECTED,
             complete = failures.isEmpty(),
             guardAvailable = guardResult.available,
-            guardChanged = guardResult.changed,
+            guardChanged = guardResult.changed || appBootResult.changed,
             summary = if (failures.isEmpty()) {
                 guardResult.message
             } else {
                 "OEM protection monitoring failed"
             },
             details = (details + failures).distinct(),
+            issues = failures.distinct(),
             observedGuardPackages = guardResult.observedPackages,
             oemArchitecture = capabilities.label
         )
@@ -220,7 +161,9 @@ internal class ProtectionRunner(
     }
 
     private fun detectCapabilities(
-        shell: (String) -> ShellResult
+        shell: (String) -> ShellResult,
+        monitoring: Boolean = false,
+        directReads: Map<String, TclProtectionProtocol.PolicySnapshot> = emptyMap()
     ): OemCapabilities {
         val legacyDump = shell(GuardProtocol.DUMP_COMMAND)
         val legacyPackages = if (legacyDump.exitCode == 0) {
@@ -233,8 +176,17 @@ internal class ProtectionRunner(
             mutableListOf<TclProtectionProtocol.ConfigSnapshot>()
         val malformedModules = mutableSetOf<String>()
         var configProviderReachable = false
+        // These facts last only for the current pass. Next time a provider
+        // that was starting up or replaced gets a fresh chance to respond.
+        val missingAuthorities = mutableSetOf<String>()
         CONFIG_SPECS.forEach { spec ->
-            val probe = probeConfig(spec, shell)
+            val probe = probePolicy(missingAuthorities, shell, spec::queryCommand) { authority, result ->
+                if (result == null) {
+                    directReads[spec.uri(authority)] as? TclProtectionProtocol.ConfigSnapshot
+                } else {
+                    TclProtectionProtocol.parseConfig(spec, authority, result.output)
+                }
+            }
             configProviderReachable =
                 configProviderReachable || probe.providerReachable
             if (probe.snapshot != null) {
@@ -243,7 +195,15 @@ internal class ProtectionRunner(
                 malformedModules += spec.module
             }
         }
-        val appBootProbe = probeAppBootPolicy(shell)
+        val appBootProbe = probePolicy(
+            missingAuthorities, shell, TclProtectionProtocol::appBootPolicyQueryCommand
+        ) { authority, result ->
+            if (result == null) {
+                directReads["content://$authority/AppBootPolicy"] as? TclProtectionProtocol.AppBootPolicySnapshot
+            } else {
+                TclProtectionProtocol.parseAppBootPolicy(authority, result.output)
+            }
+        }
         configProviderReachable =
             configProviderReachable || appBootProbe.providerReachable
 
@@ -265,20 +225,21 @@ internal class ProtectionRunner(
         val backgroundProcess = detectedConfigSnapshots.any {
             it.spec.module == TclProtectionProtocol.BACKGROUND_PROCESS.module
         }
-        val namedAppOpAvailability = if (tguardInstalled || legacyLooksPresent) {
-            START_APP_OPS.associateWith { operation ->
-                probeNamedAppOpAvailability(operation, shell)
-            }
-        } else {
-            emptyMap()
+        // The light monitor needs only the one operation that distinguishes
+        // early R75. Full checks can reuse the manager's own probe results.
+        val hybridCandidate = tguardMajorVersion == 1 && backgroundProcess
+        val knownV189 = tguardVersionName?.startsWith(KNOWN_V189_TGUARD_VERSION) == true
+        val operations = when {
+            !tguardInstalled && !legacyLooksPresent -> emptyList()
+            !monitoring -> START_APP_OPS
+            hybridCandidate && !knownV189 -> listOf(AppOpRequestClassifier.AUTO_START)
+            else -> emptyList()
         }
-        val earlyR75 = tguardMajorVersion == 1 &&
-            backgroundProcess &&
-            (
-                namedAppOpAvailability[AppOpRequestClassifier.AUTO_START] ==
-                    AppOpAvailability.UNSUPPORTED ||
-                    tguardVersionName?.startsWith(KNOWN_V189_TGUARD_VERSION) == true
-                )
+        val namedAppOps = operations.associateWith { operation ->
+            shell("appops get $companionPackage $operation")
+        }.filterValues { !TclProtectionProtocol.isUnknownAppOp(it.output) }
+        val earlyR75 = hybridCandidate &&
+            (knownV189 || AppOpRequestClassifier.AUTO_START !in namedAppOps)
         val configSnapshots = if (earlyR75) {
             detectedConfigSnapshots.filter {
                 it.spec.module in EARLY_R75_ENFORCEABLE_CONFIG_MODULES
@@ -331,9 +292,7 @@ internal class ProtectionRunner(
             appBootPolicyEnforceable = !earlyR75,
             blacklistOnlyConfigProtection = earlyR75,
             startPermissionMode = startPermissionMode,
-            supportedNamedAppOps = namedAppOpAvailability
-                .filterValues { it != AppOpAvailability.UNSUPPORTED }
-                .keys,
+            namedAppOps = namedAppOps,
             appStateController = appStateController,
             tguardMajorVersion = tguardMajorVersion,
             configProviderInstalled = isInstalled(
@@ -346,79 +305,33 @@ internal class ProtectionRunner(
         )
     }
 
-    private fun probeNamedAppOpAvailability(
-        operation: String,
-        shell: (String) -> ShellResult
-    ): AppOpAvailability {
-        val result = shell("appops get $companionPackage $operation")
-        return when {
-            TclProtectionProtocol.isUnknownAppOp(result.output) ->
-                AppOpAvailability.UNSUPPORTED
-            result.exitCode == 0 -> AppOpAvailability.SUPPORTED
-            else -> AppOpAvailability.UNKNOWN
-        }
-    }
-
-    private fun probeConfig(
-        spec: TclProtectionProtocol.ConfigSpec,
-        shell: (String) -> ShellResult
-    ): ConfigProbe {
-        var providerReachable = false
+    private fun <T> probePolicy(
+        missingAuthorities: MutableSet<String>,
+        shell: (String) -> ShellResult,
+        command: (String) -> String,
+        read: (String, ShellResult?) -> T?
+    ): PolicyProbe<T> {
+        var reachable = false
         var malformed = false
-        TclProtectionProtocol.CONFIG_AUTHORITIES.forEach { authority ->
-            val result = shell(spec.queryCommand(authority))
-            if (!isUsableConfigQuery(result)) return@forEach
-            providerReachable = true
-            val snapshot = TclProtectionProtocol.parseConfig(
-                spec,
-                authority,
-                result.output
-            )
-            if (snapshot != null) {
-                return ConfigProbe(
-                    snapshot = snapshot,
-                    providerReachable = true,
-                    malformed = false
-                )
+        for (authority in TclProtectionProtocol.CONFIG_AUTHORITIES) {
+            // A successful direct check includes read-back after any write.
+            // Only fall back to shell for an unverified module or authority.
+            read(authority, null)?.let { return PolicyProbe(it, true, false) }
+            if (authority in missingAuthorities) continue
+            val result = shell(command(authority))
+            if (!isUsableConfigQuery(result)) {
+                if ("config_content=" !in result.output &&
+                    result.output.contains("Could not find provider", ignoreCase = true)
+                ) {
+                    missingAuthorities += authority
+                }
+                continue
             }
+            reachable = true
+            read(authority, result)?.let { return PolicyProbe(it, true, false) }
             if ("config_content=" in result.output) malformed = true
         }
-        return ConfigProbe(
-            snapshot = null,
-            providerReachable = providerReachable,
-            malformed = malformed
-        )
-    }
-
-    private fun probeAppBootPolicy(
-        shell: (String) -> ShellResult
-    ): AppBootProbe {
-        var providerReachable = false
-        var malformed = false
-        TclProtectionProtocol.CONFIG_AUTHORITIES.forEach { authority ->
-            val result = shell(
-                TclProtectionProtocol.appBootPolicyQueryCommand(authority)
-            )
-            if (!isUsableConfigQuery(result)) return@forEach
-            providerReachable = true
-            val snapshot = TclProtectionProtocol.parseAppBootPolicy(
-                authority,
-                result.output
-            )
-            if (snapshot != null) {
-                return AppBootProbe(
-                    snapshot = snapshot,
-                    providerReachable = true,
-                    malformed = false
-                )
-            }
-            if ("config_content=" in result.output) malformed = true
-        }
-        return AppBootProbe(
-            snapshot = null,
-            providerReachable = providerReachable,
-            malformed = malformed
-        )
+        return PolicyProbe(null, reachable, malformed)
     }
 
     private fun ensureOemProtection(
@@ -433,12 +346,14 @@ internal class ProtectionRunner(
                 available = true,
                 changed = false,
                 applicable = true,
-                message = "TCL config is unreadable (${capabilities.malformedConfigModules.joinToString()}); nothing was changed",
+                message = "TCL config is unreadable (${capabilities.malformedConfigModules.joinToString()})",
                 observedPackages = emptySet(),
                 effectivePackages = emptySet()
             )
         } else if (capabilities.configSnapshots.isNotEmpty()) {
-            results += ensureConfigProtection(packages, capabilities, shell)
+            results += synchronized(TclProtectionProtocol.writeLock) {
+                ensureConfigProtection(packages, capabilities, shell)
+            }
         }
         if (capabilities.legacyPackages.isNotEmpty()) {
             results += ensureLegacyWhitelist(
@@ -446,15 +361,13 @@ internal class ProtectionRunner(
                 capabilities.legacyPackages,
                 shell
             )
-        } else if (capabilities.legacyDump != null &&
-            capabilities.configSnapshots.isEmpty()
-        ) {
+        } else if (capabilities.unreadableLegacyWhitelist) {
             results += GuardResult(
                 success = false,
                 available = false,
                 changed = false,
                 applicable = true,
-                message = "TCL Guard returned no parseable whitelist; no vendor entries were changed",
+                message = "TCL Guard returned no parseable whitelist",
                 observedPackages = emptySet(),
                 effectivePackages = emptySet()
             )
@@ -508,9 +421,7 @@ internal class ProtectionRunner(
                 observedPackages = capabilities.legacyPackages,
                 effectivePackages = capabilities.legacyPackages
             )
-        } else if (capabilities.legacyDump != null &&
-            capabilities.configSnapshots.isEmpty()
-        ) {
+        } else if (capabilities.unreadableLegacyWhitelist) {
             results += GuardResult(
                 success = false,
                 available = false,
@@ -533,15 +444,16 @@ internal class ProtectionRunner(
         results: List<GuardResult>
     ): GuardResult {
         val applicableResults = results.filter { it.applicable }
+        val failed = results.filterNot { it.success }
         val effective = packages.filterTo(linkedSetOf()) { packageName ->
             applicableResults.all { packageName in it.effectivePackages }
         }
         return GuardResult(
-            success = results.all { it.success },
+            success = failed.isEmpty(),
             available = results.any { it.available },
             changed = results.any { it.changed },
             applicable = applicableResults.isNotEmpty(),
-            message = results.joinToString("; ") { it.message },
+            message = failed.ifEmpty { results }.joinToString(". ") { it.message },
             observedPackages = results.flatMapTo(linkedSetOf()) {
                 it.observedPackages
             },
@@ -554,8 +466,7 @@ internal class ProtectionRunner(
         current: Set<String>,
         shell: (String) -> ShellResult
     ): GuardResult {
-        val updated = GuardProtocol.mergeWhitelist(current, packages)
-        if (updated == current) {
+        if (current.containsAll(packages)) {
             return GuardResult(
                 success = true,
                 available = true,
@@ -566,6 +477,25 @@ internal class ProtectionRunner(
                 effectivePackages = current
             )
         }
+        // Discovery and persistent-policy repairs can take several seconds.
+        // A cloud refresh in that window must not lose newly added entries.
+        val fresh = shell(GuardProtocol.DUMP_COMMAND)
+        val latest = GuardProtocol.parseKillWhitelist(fresh.output)
+        if (fresh.exitCode != 0 || latest.isEmpty()) {
+            return GuardResult(
+                success = false, available = false, changed = false, applicable = true,
+                message = "TCL Guard whitelist could not be reread safely",
+                observedPackages = current, effectivePackages = emptySet()
+            )
+        }
+        val updated = GuardProtocol.mergeWhitelist(latest, packages)
+        if (latest == updated) {
+            return GuardResult(
+                success = true, available = true, changed = false, applicable = true,
+                message = "TCL Guard whitelist verified (${latest.size} entries)",
+                observedPackages = latest, effectivePackages = latest
+            )
+        }
         val setResult = shell(GuardProtocol.setWhitelistCommand(updated))
         if (setResult.exitCode != 0) {
             return GuardResult(
@@ -574,8 +504,8 @@ internal class ProtectionRunner(
                 changed = false,
                 applicable = true,
                 message = "TCL Guard rejected whitelist update: ${brief(setResult.output)}",
-                observedPackages = current,
-                effectivePackages = current
+                observedPackages = latest,
+                effectivePackages = latest
             )
         }
         val verification = shell(GuardProtocol.DUMP_COMMAND)
@@ -584,7 +514,7 @@ internal class ProtectionRunner(
         } else {
             emptySet()
         }
-        val missing = packages - verified
+        val missing = updated - verified
         return GuardResult(
             success = missing.isEmpty(),
             available = true,
@@ -595,9 +525,32 @@ internal class ProtectionRunner(
             } else {
                 "TCL Guard whitelist is still missing: ${missing.joinToString(", ")}"
             },
-            observedPackages = current,
+            observedPackages = latest,
             effectivePackages = verified
         )
+    }
+
+    private fun updatePolicy(
+        snapshot: TclProtectionProtocol.PolicySnapshot,
+        original: ShellResult,
+        shell: (String) -> ShellResult
+    ): String? {
+        var result = shell(TclProtectionProtocol.updateCommand(snapshot))
+        // Android 11's content tool can reject JSON colons before calling the
+        // provider, then exit with code 0. Retry only that parser error and
+        // only if the previously validated single row has not changed.
+        if (result.output.lineSequence().any {
+                it.startsWith("[ERROR] Binding not well formed: config_content:s:")
+            }
+        ) {
+            if (shell(snapshot.queryCommand) != original) return "provider row changed during update"
+            result = shell(TclProtectionProtocol.updateCommand(snapshot, escapeColons = true))
+        }
+        // Some versions print nothing on success. Both callers must read back
+        // the row even when the tool reports one row updated.
+        return if (result.exitCode == 0 &&
+            (result.output.isBlank() || TclProtectionProtocol.isContentUpdateSuccessful(result.output))
+        ) null else brief(result.output)
     }
 
     private fun ensureConfigProtection(
@@ -615,6 +568,13 @@ internal class ProtectionRunner(
         val errors = mutableListOf<String>()
 
         capabilities.configSnapshots.forEach { original ->
+            val packagesToPersist = if (original.spec == TclProtectionProtocol.TGUARD_MEMORY_MANAGER) {
+                packages + capabilities.legacyPackages
+            } else packages
+            if (packagesToPersist.all { original.isProtected(it) }) {
+                verifiedSnapshots += original
+                return@forEach
+            }
             val latestResult = shell(original.queryCommand)
             val snapshot = if (isUsableConfigQuery(latestResult)) {
                 TclProtectionProtocol.parseConfig(
@@ -629,24 +589,14 @@ internal class ProtectionRunner(
                 errors += "${original.spec.label} could not be reread safely"
                 return@forEach
             }
-            val packagesToPersist = if (
-                snapshot.spec.module ==
-                TclProtectionProtocol.TGUARD_MEMORY_MANAGER.module
-            ) {
-                packages + capabilities.legacyPackages
-            } else {
-                packages
+            if (!snapshot.protect(packagesToPersist)) {
+                verifiedSnapshots += snapshot
+                return@forEach
             }
-            val moduleChanged = snapshot.protect(packagesToPersist)
-            if (moduleChanged) {
-                val update = shell(TclProtectionProtocol.updateCommand(snapshot))
-                if (update.exitCode != 0 ||
-                    !TclProtectionProtocol.isContentUpdateSuccessful(update.output)
-                ) {
-                    errors += "${snapshot.spec.label} update failed: ${brief(update.output)}"
-                    return@forEach
-                }
-                changed = true
+            val error = updatePolicy(snapshot, latestResult, shell)
+            if (error != null) {
+                errors += "${snapshot.spec.label} update failed: $error"
+                return@forEach
             }
             val verification = shell(snapshot.queryCommand)
             val verified = TclProtectionProtocol.parseConfig(
@@ -654,9 +604,13 @@ internal class ProtectionRunner(
                 snapshot.authority,
                 verification.output
             )
-            if (verification.exitCode != 0 || verified == null) {
+            if (!isUsableConfigQuery(verification) || verified == null ||
+                (!capabilities.blacklistOnlyConfigProtection &&
+                    !verified.protectedPackages().containsAll(snapshot.protectedPackages()))
+            ) {
                 errors += "${snapshot.spec.label} could not be verified"
             } else {
+                changed = true
                 verifiedSnapshots += verified
             }
         }
@@ -667,7 +621,7 @@ internal class ProtectionRunner(
                 available = true,
                 changed = changed,
                 applicable = true,
-                message = errors.joinToString("; "),
+                message = errors.joinToString(". "),
                 observedPackages = observed,
                 effectivePackages = if (
                     verifiedSnapshots.size == capabilities.configSnapshots.size
@@ -742,7 +696,7 @@ internal class ProtectionRunner(
                 success = false,
                 applicable = true,
                 changed = false,
-                message = "TCL AppBootPolicy is unreadable; startup policy was not changed"
+                message = "TCL AppBootPolicy is unreadable"
             )
         }
         val detected = capabilities.appBootPolicy
@@ -756,6 +710,19 @@ internal class ProtectionRunner(
             )
         }
 
+        if (detected.arePackagesProtected(packages) == true) {
+            return verifyAppBootPolicy(packages, capabilities)
+        }
+        return synchronized(TclProtectionProtocol.writeLock) {
+            repairAppBootPolicy(detected, packages, shell)
+        }
+    }
+
+    private fun repairAppBootPolicy(
+        detected: TclProtectionProtocol.AppBootPolicySnapshot,
+        packages: Set<String>,
+        shell: (String) -> ShellResult
+    ): PolicyResult {
         val latestResult = shell(detected.queryCommand)
         val latest = if (isUsableConfigQuery(latestResult)) {
             TclProtectionProtocol.parseAppBootPolicy(
@@ -777,15 +744,13 @@ internal class ProtectionRunner(
         val changed = latest.protectPackages(packages)
         if (changed) {
             latest.advanceDynamicVersion()
-            val update = shell(TclProtectionProtocol.updateCommand(latest))
-            if (update.exitCode != 0 ||
-                !TclProtectionProtocol.isContentUpdateSuccessful(update.output)
-            ) {
+            val error = updatePolicy(latest, latestResult, shell)
+            if (error != null) {
                 return PolicyResult(
                     success = false,
                     applicable = true,
                     changed = false,
-                    message = "TCL AppBootPolicy update failed: ${brief(update.output)}"
+                    message = "TCL AppBootPolicy update failed: $error"
                 )
             }
         }
@@ -799,15 +764,15 @@ internal class ProtectionRunner(
         } else {
             null
         }
-        val protected = verified?.arePackagesProtected(packages)
+        val protected = verified?.arePackagesProtected(packages) == true && verified.retainsPolicy(latest)
         return PolicyResult(
-            success = protected == true,
+            success = protected,
             applicable = true,
-            changed = changed && protected == true,
+            changed = changed && protected,
             message = when {
-                protected == true && changed ->
+                protected && changed ->
                     "TCL AppBootPolicy startup and foreground protection restored"
-                protected == true ->
+                protected ->
                     "TCL AppBootPolicy startup and foreground protection verified"
                 else ->
                     "TCL AppBootPolicy did not retain Guard Manager protection"
@@ -937,523 +902,222 @@ internal class ProtectionRunner(
         }
     }
 
-    private fun applyBootPermissions(
-        packageName: String,
+    private data class StartPermissions(
+        val boot: ProtectionState = ProtectionState.NOT_APPLICABLE,
+        val association: ProtectionState = ProtectionState.NOT_APPLICABLE
+    )
+
+    private fun checkStartPermissions(
+        name: String,
         capabilities: OemCapabilities,
+        repair: Boolean,
         shell: (String) -> ShellResult,
         details: MutableList<String>,
         failures: MutableList<String>
-    ) {
-        when (capabilities.startPermissionMode) {
-            StartPermissionMode.NONE ->
-                details += "No supported TCL start app-ops on this architecture"
-            StartPermissionMode.TVWEISHI_NUMERIC ->
-                applyTvweishiAutoLaunch(packageName, shell, details, failures)
-            StartPermissionMode.TCL_NAMED ->
-                applyNamedBootPermissions(
-                    packageName,
-                    capabilities.supportedNamedAppOps,
-                    shell,
-                    details,
-                    failures
-                )
+    ): StartPermissions {
+        return when (capabilities.startPermissionMode) {
+            StartPermissionMode.NONE -> StartPermissions()
             StartPermissionMode.TCL_BOOT_RECEIVERS ->
-                applyBootReceiverPermission(
-                    packageName,
-                    shell,
-                    details,
-                    failures
-                )
-        }
-    }
-
-    private fun applyNamedBootPermissions(
-        packageName: String,
-        supportedOperations: Set<String>,
-        shell: (String) -> ShellResult,
-        details: MutableList<String>,
-        failures: MutableList<String>
-    ) {
-        val applicableOperations = START_APP_OPS.filter { operation ->
-            operation in supportedOperations &&
-            readNamedAppOpState(packageName, operation, shell) !=
-                ProtectionState.NOT_APPLICABLE
-        }
-        applicableOperations.forEach { operation ->
-            val result = shell("appops set $packageName $operation allow")
-            if (result.exitCode != 0) {
-                failures += "$operation update failed for $packageName: ${brief(result.output)}"
-            }
-        }
-        val missing = applicableOperations.filter {
-            readNamedAppOpState(packageName, it, shell) != ProtectionState.ACTIVE
-        }
-        if (applicableOperations.isEmpty()) {
-            details += "No TCL start permissions requested by $packageName"
-        } else if (missing.isEmpty()) {
-            details += "TCL boot and association permissions verified for $packageName"
-        } else {
-            failures += "Boot permissions not verified for $packageName: ${missing.joinToString(", ")}"
-        }
-    }
-
-    private fun applyBootReceiverPermission(
-        packageName: String,
-        shell: (String) -> ShellResult,
-        details: MutableList<String>,
-        failures: MutableList<String>
-    ) {
-        val allReceivers = bootReceiverComponents(packageName, true)
-        if (allReceivers == null) {
-            failures += "BOOT_COMPLETED receiver discovery failed for $packageName"
-            return
-        }
-        if (allReceivers.isEmpty()) {
-            details += "No BOOT_COMPLETED receiver requested by $packageName"
-            return
-        }
-        val enabledBefore = bootReceiverComponents(packageName, false)
-        if (enabledBefore == null) {
-            failures += "Enabled boot receivers could not be read for $packageName"
-            return
-        }
-        val initiallyMissing = allReceivers - enabledBefore
-        initiallyMissing.forEach { componentName ->
-            val command = BootReceiverProtocol.enableCommand(
-                packageName,
-                componentName
-            )
-            if (command == null) {
-                failures += "Unsafe boot receiver name rejected for $packageName"
-                return@forEach
-            }
-            val result = shell(command)
-            if (result.exitCode != 0) {
-                failures +=
-                    "Boot receiver enable failed for $componentName: " +
-                    brief(result.output)
-            }
-        }
-        val enabledAfter = bootReceiverComponents(packageName, false)
-        val missingAfter = if (enabledAfter == null) {
-            allReceivers
-        } else {
-            allReceivers - enabledAfter
-        }
-        when {
-            enabledAfter == null ->
-                failures += "Boot receivers could not be verified for $packageName"
-            missingAfter.isNotEmpty() ->
-                failures +=
-                    "Boot receivers remain disabled for $packageName: " +
-                    missingAfter.joinToString(", ")
-            initiallyMissing.isNotEmpty() ->
-                details +=
-                    "BOOT_COMPLETED receivers restored for $packageName " +
-                    "(${allReceivers.size})"
-            else ->
-                details +=
-                    "BOOT_COMPLETED receivers verified for $packageName " +
-                    "(${allReceivers.size})"
-        }
-    }
-
-    private fun applyTvweishiAutoLaunch(
-        packageName: String,
-        shell: (String) -> ShellResult,
-        details: MutableList<String>,
-        failures: MutableList<String>
-    ) {
-        val result = shell(
-            "appops set $packageName ${TclProtectionProtocol.LEGACY_AUTO_LAUNCH_OP} allow"
-        )
-        if (result.exitCode != 0 ||
-            readTvweishiAutoLaunchState(packageName, shell) != ProtectionState.ACTIVE
-        ) {
-            failures += "Legacy TV Safety Guard auto-launch was not verified for $packageName"
-        } else {
-            details += "Legacy TV Safety Guard auto-launch verified for $packageName"
-        }
-    }
-
-    private fun verifyBootPermissions(
-        packageName: String,
-        capabilities: OemCapabilities,
-        shell: (String) -> ShellResult,
-        details: MutableList<String>,
-        failures: MutableList<String>
-    ) {
-        when (capabilities.startPermissionMode) {
-            StartPermissionMode.NONE ->
-                details += "No supported TCL start app-ops on this architecture"
+                StartPermissions(boot = checkBootReceivers(name, repair, shell, details, failures))
             StartPermissionMode.TVWEISHI_NUMERIC -> {
-                if (readTvweishiAutoLaunchState(packageName, shell) ==
-                    ProtectionState.ACTIVE
-                ) {
-                    details += "Legacy TV Safety Guard auto-launch is active for $packageName"
-                } else {
-                    failures += "Legacy TV Safety Guard auto-launch is not active for $packageName"
+                val operation = TclProtectionProtocol.LEGACY_AUTO_LAUNCH_OP
+                fun isAllowed(): Boolean {
+                    val result = shell("appops get $name $operation")
+                    return result.exitCode == 0 && TclProtectionProtocol.isAnyAppOpAllowed(result.output)
                 }
+                var active = isAllowed()
+                if (repair && !active) {
+                    val update = shell("appops set $name $operation allow")
+                    active = isAllowed()
+                    if (update.exitCode != 0) failures += "Auto-launch update failed for $name"
+                }
+                if (active) details += "Legacy TV Safety Guard auto-launch verified for $name"
+                else failures += "Legacy TV Safety Guard auto-launch is not active for $name"
+                StartPermissions(boot = state(active))
             }
-            StartPermissionMode.TCL_NAMED ->
-                verifyNamedBootPermissions(
-                    packageName,
-                    capabilities.supportedNamedAppOps,
-                    shell,
-                    details,
-                    failures
+            StartPermissionMode.TCL_NAMED -> {
+                fun check(operation: String): ProtectionState {
+                    val probe = capabilities.namedAppOps[operation]
+                        ?: return ProtectionState.NOT_APPLICABLE
+                    val command = "appops get $name $operation"
+                    val before = if (name == companionPackage) probe else shell(command)
+                    val mode = if (before.exitCode == 0) {
+                        GuardProtocol.appOpMode(before.output, operation)
+                    } else null
+                    if (mode.equals("allow", ignoreCase = true)) return ProtectionState.ACTIVE
+                    if (mode == null && !isAppOpRequested(name, operation)) {
+                        return ProtectionState.NOT_APPLICABLE
+                    }
+                    if (repair) {
+                        val update = shell("appops set $name $operation allow")
+                        val after = shell(command)
+                        if (update.exitCode != 0) {
+                            failures += "$operation update failed for $name: ${brief(update.output)}"
+                        }
+                        if (after.exitCode == 0 && GuardProtocol.isAppOpAllowed(after.output, operation)) {
+                            return ProtectionState.ACTIVE
+                        }
+                    }
+                    failures += "$operation is not active for $name"
+                    return ProtectionState.INACTIVE
+                }
+                StartPermissions(
+                    boot = check(AppOpRequestClassifier.AUTO_START),
+                    association = check(AppOpRequestClassifier.ASSOCIATION_START)
                 )
-            StartPermissionMode.TCL_BOOT_RECEIVERS ->
-                verifyBootReceiverPermission(packageName, details, failures)
+            }
         }
     }
 
-    private fun verifyNamedBootPermissions(
-        packageName: String,
-        supportedOperations: Set<String>,
+    private fun checkBootReceivers(
+        name: String,
+        repair: Boolean,
         shell: (String) -> ShellResult,
         details: MutableList<String>,
         failures: MutableList<String>
-    ) {
-        val states = START_APP_OPS
-            .filter { it in supportedOperations }
-            .associateWith { operation ->
-                readNamedAppOpState(packageName, operation, shell)
-            }
-        val applicable = states.filterValues {
-            it != ProtectionState.NOT_APPLICABLE
+    ): ProtectionState {
+        val all = bootReceiverComponents(name, true)
+        if (all == null) {
+            failures += "BOOT_COMPLETED receiver discovery failed for $name"
+            return ProtectionState.INACTIVE
         }
-        val missing = applicable.filterValues {
-            it != ProtectionState.ACTIVE
-        }.keys
-        if (applicable.isEmpty()) {
-            details += "No TCL start permissions requested by $packageName"
-        } else if (missing.isEmpty()) {
-            details += "TCL boot and association permissions are active for $packageName"
-        } else {
-            failures +=
-                "Boot permissions are not active for $packageName: ${missing.joinToString(", ")}"
-        }
-    }
-
-    private fun verifyBootReceiverPermission(
-        packageName: String,
-        details: MutableList<String>,
-        failures: MutableList<String>
-    ) {
-        when (readBootReceiverState(packageName)) {
-            ProtectionState.ACTIVE ->
-                details += "BOOT_COMPLETED receivers are active for $packageName"
-            ProtectionState.NOT_APPLICABLE ->
-                details += "No BOOT_COMPLETED receiver requested by $packageName"
-            ProtectionState.INACTIVE ->
-                failures += "BOOT_COMPLETED receivers are not active for $packageName"
-        }
-    }
-
-    private fun applyAppStateController(
-        packages: Set<String>,
-        capabilities: OemCapabilities,
-        requestEnrollment: Boolean,
-        shell: (String) -> ShellResult,
-        details: MutableList<String>,
-        failures: MutableList<String>
-    ) {
-        if (!capabilities.appStateController) return
-        packages.forEach { packageName ->
-            val disabledBefore = readPackageDisabled(packageName, shell)
-            if (disabledBefore == null) {
-                failures += "AppStateController package state could not be read for $packageName"
-                return@forEach
-            }
-            if (disabledBefore || requestEnrollment) {
-                val enable = shell("pm enable --user 0 $packageName")
-                if (enable.exitCode != 0) {
-                    failures += "AppStateController enable request failed for $packageName: ${brief(enable.output)}"
-                    return@forEach
+        if (all.isEmpty()) return ProtectionState.NOT_APPLICABLE
+        var enabled = bootReceiverComponents(name, false)
+        if (repair && enabled != null && !enabled.containsAll(all)) {
+            for (component in all - enabled) {
+                val command = BootReceiverProtocol.enableCommand(name, component)
+                if (command == null) {
+                    failures += "Unsafe boot receiver name rejected for $name"
+                    continue
+                }
+                val update = shell(command)
+                if (update.exitCode != 0) {
+                    failures += "Boot receiver enable failed for $component: ${brief(update.output)}"
                 }
             }
-            val disabledAfter = readPackageDisabled(packageName, shell)
-            if (disabledAfter == null) {
-                failures += "AppStateController package state could not be verified for $packageName"
-            } else if (disabledAfter) {
-                failures += "AppStateController left $packageName disabled"
-            } else {
-                details += if (requestEnrollment) {
-                    "AppStateController enable-list enrollment requested for $packageName (experimental)"
-                } else if (disabledBefore) {
-                    "AppStateController package state restored for $packageName"
-                } else {
-                    "AppStateController package state verified for $packageName"
+            enabled = bootReceiverComponents(name, false)
+        }
+        val active = enabled?.containsAll(all) == true
+        if (active) details += "BOOT_COMPLETED receivers verified for $name (${all.size})"
+        else failures += "BOOT_COMPLETED receivers could not be verified for $name"
+        return state(active)
+    }
+
+    private fun checkPackageStates(
+        packages: Set<String>,
+        repair: Boolean,
+        shell: (String) -> ShellResult,
+        details: MutableList<String>,
+        failures: MutableList<String>
+    ) {
+        fun disabledPackages(): Set<String>? {
+            val result = shell("pm list packages -d --user 0")
+            return if (result.exitCode == 0) GuardProtocol.listedPackages(result.output) else null
+        }
+        val before = disabledPackages()
+        if (before == null) {
+            failures += "AppStateController package state could not be read"
+            return
+        }
+        val disabled = packages.intersect(before)
+        // Explicitly enabling an already-enabled app can kill its process.
+        if (repair && disabled.isNotEmpty()) {
+            for (name in disabled) {
+                val update = shell("pm enable --user 0 $name")
+                if (update.exitCode != 0) {
+                    failures += "AppStateController enable request failed for $name: ${brief(update.output)}"
                 }
             }
         }
+        val after = if (repair && disabled.isNotEmpty()) disabledPackages() else before
+        if (after == null) {
+            failures += "AppStateController package state could not be verified"
+            return
+        }
+        for (name in packages) {
+            if (name in after) failures += "AppStateController package is disabled: $name"
+            else details += "AppStateController package state verified for $name"
+        }
     }
 
-    private fun verifyAppStateController(
+    private fun checkBatteryExemptions(
         packages: Set<String>,
-        capabilities: OemCapabilities,
+        repair: Boolean,
         shell: (String) -> ShellResult,
         details: MutableList<String>,
         failures: MutableList<String>
-    ) {
-        if (!capabilities.appStateController) return
-        packages.forEach { packageName ->
-            val disabled = readPackageDisabled(packageName, shell)
-            if (disabled == null) {
-                failures += "AppStateController package state could not be read for $packageName"
-            } else if (disabled) {
-                failures += "AppStateController package is disabled: $packageName"
-            } else {
-                details += "AppStateController package is enabled: $packageName"
+    ): Set<String> {
+        fun read(): Set<String> {
+            val result = shell("dumpsys deviceidle whitelist")
+            return if (result.exitCode == 0) GuardProtocol.idleExemptions(result.output) else emptySet()
+        }
+        val before = read()
+        val missing = packages - before
+        if (repair && missing.isNotEmpty()) {
+            for (name in missing) {
+                val update = shell("dumpsys deviceidle whitelist +$name")
+                if (update.exitCode != 0) {
+                    failures += "Battery exemption update failed for $name: ${brief(update.output)}"
+                }
             }
         }
-    }
-
-    private fun readPackageDisabled(
-        packageName: String,
-        shell: (String) -> ShellResult
-    ): Boolean? {
-        val result = shell("pm list packages -d $packageName")
-        if (result.exitCode != 0) return null
-        return GuardProtocol.containsPackage(result.output, packageName)
-    }
-
-    private fun applyDeviceIdleExemption(
-        packageName: String,
-        shell: (String) -> ShellResult,
-        details: MutableList<String>,
-        failures: MutableList<String>
-    ) {
-        val result = shell("dumpsys deviceidle whitelist +$packageName")
-        if (result.exitCode != 0) {
-            failures += "Battery exemption update failed for $packageName: ${brief(result.output)}"
-            return
+        val after = if (repair && missing.isNotEmpty()) read() else before
+        for (name in packages) {
+            if (name in after) details += "Battery exemption verified for $name"
+            else failures += "Battery exemption not verified for $name"
         }
-        val verification = shell("dumpsys deviceidle whitelist")
-        if (verification.exitCode == 0 &&
-            GuardProtocol.containsPackage(verification.output, packageName)
-        ) {
-            details += "Battery exemption verified for $packageName"
-        } else {
-            failures += "Battery exemption not verified for $packageName"
-        }
+        return after
     }
 
-    private fun verifyDeviceIdleExemption(
-        packageName: String,
-        shell: (String) -> ShellResult,
-        details: MutableList<String>,
-        failures: MutableList<String>
-    ) {
-        val verification = shell("dumpsys deviceidle whitelist")
-        if (verification.exitCode == 0 &&
-            GuardProtocol.containsPackage(verification.output, packageName)
-        ) {
-            details += "Battery exemption is active for $packageName"
-        } else {
-            failures += "Battery exemption is not active for $packageName"
-        }
-    }
-
-    private fun applyAlwaysOnVpn(
+    private fun checkAlwaysOnVpn(
         config: ProtectionConfig,
+        repair: Boolean,
         shell: (String) -> ShellResult,
         details: MutableList<String>,
         failures: MutableList<String>
-    ) {
-        val vpnPackage = config.alwaysOnVpnPackage
-        if (vpnPackage != null &&
-            (!GuardProtocol.isValidPackageName(vpnPackage) || !isVpnApp(vpnPackage))
-        ) {
-            failures += "Selected package is not an installed VPN app: $vpnPackage"
-            return
+    ): String? {
+        val appKey = "always_on_vpn_app"
+        val lockdownKey = "always_on_vpn_lockdown"
+        fun read(key: String): String? = shell("settings get secure $key")
+            .takeIf { it.exitCode == 0 }?.output?.trim()
+        var selected = read(appKey)
+        if (!config.manageAlwaysOnVpn) {
+            details += "Always-on VPN is not managed"
+            return selected
         }
-        val commands = if (vpnPackage == null) {
-            listOf(
-                "settings delete secure always_on_vpn_app",
-                "settings put secure always_on_vpn_lockdown 0"
-            )
-        } else {
-            listOf(
-                "settings put secure always_on_vpn_app $vpnPackage",
-                "settings put secure always_on_vpn_lockdown ${if (config.vpnLockdown) 1 else 0}"
-            )
+        val vpn = config.alwaysOnVpnPackage
+        if (vpn != null && (!GuardProtocol.isValidPackageName(vpn) || !isVpnApp(vpn))) {
+            failures += "Selected package is not an installed VPN app: $vpn"
+            return selected
         }
-        commands.forEach { command ->
-            val result = shell(command)
-            if (result.exitCode != 0) {
-                failures += "Always-on VPN command failed: $command: ${brief(result.output)}"
-                return
+        val expected = if (vpn != null && config.vpnLockdown) "1" else "0"
+        fun appMatches(value: String?): Boolean =
+            if (vpn == null) value != null && GuardProtocol.isSettingEmpty(value) else value == vpn
+        var lockdown = read(lockdownKey)
+        if (repair && !appMatches(selected)) {
+            val command = if (vpn == null) "settings delete secure $appKey"
+                else "settings put secure $appKey $vpn"
+            val update = shell(command)
+            selected = read(appKey)
+            if (update.exitCode != 0 || !appMatches(selected)) {
+                failures += "Always-on VPN selection could not be verified"
+                return selected
             }
+            // The platform may reset lockdown when changing providers.
+            lockdown = read(lockdownKey)
         }
-        verifyAlwaysOnVpnResult(config, shell, details, failures, "verified")
-    }
-
-    private fun verifyAlwaysOnVpn(
-        config: ProtectionConfig,
-        shell: (String) -> ShellResult,
-        details: MutableList<String>,
-        failures: MutableList<String>
-    ) {
-        val vpnPackage = config.alwaysOnVpnPackage
-        if (vpnPackage != null &&
-            (!GuardProtocol.isValidPackageName(vpnPackage) || !isVpnApp(vpnPackage))
-        ) {
-            failures += "Selected package is not an installed VPN app: $vpnPackage"
-            return
+        if (repair && lockdown != expected) {
+            val update = shell("settings put secure $lockdownKey $expected")
+            lockdown = read(lockdownKey)
+            if (update.exitCode != 0) failures += "Always-on VPN lockdown update failed"
         }
-        verifyAlwaysOnVpnResult(config, shell, details, failures, "active")
-    }
-
-    private fun verifyAlwaysOnVpnResult(
-        config: ProtectionConfig,
-        shell: (String) -> ShellResult,
-        details: MutableList<String>,
-        failures: MutableList<String>,
-        activeWord: String
-    ) {
-        val vpnPackage = config.alwaysOnVpnPackage
-        val currentVpn = shell("settings get secure always_on_vpn_app")
-        val currentLockdown = shell("settings get secure always_on_vpn_lockdown")
-        val vpnMatches = if (vpnPackage == null) {
-            GuardProtocol.isSettingEmpty(currentVpn.output)
-        } else {
-            GuardProtocol.isSettingValue(currentVpn.output, vpnPackage)
-        }
-        val expectedLockdown = if (vpnPackage != null && config.vpnLockdown) "1" else "0"
-        val lockdownMatches =
-            GuardProtocol.isSettingValue(currentLockdown.output, expectedLockdown)
-        if (currentVpn.exitCode == 0 && currentLockdown.exitCode == 0 &&
-            vpnMatches && lockdownMatches
-        ) {
-            details += if (vpnPackage == null) {
-                "Always-on VPN is cleared"
-            } else {
-                "Always-on VPN is $activeWord for $vpnPackage (lockdown $expectedLockdown)"
-            }
+        if (appMatches(selected) && lockdown == expected) {
+            details += if (vpn == null) "Always-on VPN is cleared"
+                else "Always-on VPN verified for $vpn (lockdown $expected)"
         } else {
             failures += "Always-on VPN does not match the selected configuration"
         }
-    }
-
-    private fun readAppStatuses(
-        packages: Set<String>,
-        guardResult: GuardResult,
-        capabilities: OemCapabilities,
-        shell: (String) -> ShellResult
-    ): List<AppProtectionStatus> {
-        val processDump = shell("ps -A")
-        val batteryDump = shell("dumpsys deviceidle whitelist")
-        val currentVpn = shell("settings get secure always_on_vpn_app")
-        return packages.sorted().map { packageName ->
-            val bootState = when (capabilities.startPermissionMode) {
-                StartPermissionMode.NONE -> ProtectionState.NOT_APPLICABLE
-                StartPermissionMode.TVWEISHI_NUMERIC ->
-                    readTvweishiAutoLaunchState(packageName, shell)
-                StartPermissionMode.TCL_NAMED -> if (
-                    AppOpRequestClassifier.AUTO_START in
-                    capabilities.supportedNamedAppOps
-                ) {
-                    readNamedAppOpState(
-                        packageName,
-                        AppOpRequestClassifier.AUTO_START,
-                        shell
-                    )
-                } else {
-                    ProtectionState.NOT_APPLICABLE
-                }
-                StartPermissionMode.TCL_BOOT_RECEIVERS ->
-                    readBootReceiverState(packageName)
-            }
-            val associationState = when (capabilities.startPermissionMode) {
-                StartPermissionMode.TCL_NAMED -> if (
-                    AppOpRequestClassifier.ASSOCIATION_START in
-                    capabilities.supportedNamedAppOps
-                ) {
-                    readNamedAppOpState(
-                        packageName,
-                        AppOpRequestClassifier.ASSOCIATION_START,
-                        shell
-                    )
-                } else {
-                    ProtectionState.NOT_APPLICABLE
-                }
-                else -> ProtectionState.NOT_APPLICABLE
-            }
-            AppProtectionStatus(
-                packageName = packageName,
-                running = state(
-                    processDump.exitCode == 0 &&
-                        GuardProtocol.isProcessRunning(
-                            processDump.output,
-                            packageName
-                        )
-                ),
-                killWhitelist = if (guardResult.applicable) {
-                    state(packageName in guardResult.effectivePackages)
-                } else {
-                    ProtectionState.NOT_APPLICABLE
-                },
-                bootPermission = bootState,
-                associationPermission = associationState,
-                batteryExemption = state(
-                    batteryDump.exitCode == 0 &&
-                        GuardProtocol.containsPackage(batteryDump.output, packageName)
-                ),
-                alwaysOnVpn = if (
-                    currentVpn.exitCode == 0 &&
-                    GuardProtocol.isSettingValue(currentVpn.output, packageName)
-                ) {
-                    ProtectionState.ACTIVE
-                } else {
-                    ProtectionState.NOT_APPLICABLE
-                }
-            )
-        }
-    }
-
-    private fun readBootReceiverState(packageName: String): ProtectionState {
-        val allReceivers = bootReceiverComponents(packageName, true)
-            ?: return ProtectionState.INACTIVE
-        if (allReceivers.isEmpty()) return ProtectionState.NOT_APPLICABLE
-        val enabledReceivers = bootReceiverComponents(packageName, false)
-            ?: return ProtectionState.INACTIVE
-        return state(enabledReceivers.containsAll(allReceivers))
-    }
-
-    private fun readNamedAppOpState(
-        packageName: String,
-        operation: String,
-        shell: (String) -> ShellResult
-    ): ProtectionState {
-        val result = shell("appops get $packageName $operation")
-        val hasExistingRecord =
-            result.exitCode == 0 && GuardProtocol.hasAppOp(result.output, operation)
-        val applicable = hasExistingRecord || isAppOpRequested(packageName, operation)
-        return when {
-            !applicable -> ProtectionState.NOT_APPLICABLE
-            result.exitCode == 0 &&
-                GuardProtocol.isAppOpAllowed(result.output, operation) ->
-                ProtectionState.ACTIVE
-            else -> ProtectionState.INACTIVE
-        }
-    }
-
-    private fun readTvweishiAutoLaunchState(
-        packageName: String,
-        shell: (String) -> ShellResult
-    ): ProtectionState {
-        val result = shell(
-            "appops get $packageName ${TclProtectionProtocol.LEGACY_AUTO_LAUNCH_OP}"
-        )
-        return if (result.exitCode == 0 &&
-            TclProtectionProtocol.isAnyAppOpAllowed(result.output)
-        ) {
-            ProtectionState.ACTIVE
-        } else {
-            ProtectionState.INACTIVE
-        }
+        return selected
     }
 
     private fun prependManagedPackages(
@@ -1484,12 +1148,6 @@ internal class ProtectionRunner(
         NONE
     }
 
-    private enum class AppOpAvailability {
-        SUPPORTED,
-        UNSUPPORTED,
-        UNKNOWN
-    }
-
     private data class OemCapabilities(
         val label: String,
         val legacyDump: ShellResult?,
@@ -1501,13 +1159,17 @@ internal class ProtectionRunner(
         val appBootPolicyEnforceable: Boolean,
         val blacklistOnlyConfigProtection: Boolean,
         val startPermissionMode: StartPermissionMode,
-        val supportedNamedAppOps: Set<String>,
+        val namedAppOps: Map<String, ShellResult>,
         val appStateController: Boolean,
         val tguardMajorVersion: Int? = null,
         val configProviderInstalled: Boolean = false,
         val configProviderReachable: Boolean = false,
         val oemDetected: Boolean
-    )
+    ) {
+        val unreadableLegacyWhitelist: Boolean
+            get() = legacyDump != null && (configSnapshots.isEmpty() ||
+                legacyDump.output.lineSequence().any { it.trimStart().startsWith("KillWhiteList:") })
+    }
 
     private data class GuardResult(
         val success: Boolean,
@@ -1526,14 +1188,8 @@ internal class ProtectionRunner(
         val message: String
     )
 
-    private data class ConfigProbe(
-        val snapshot: TclProtectionProtocol.ConfigSnapshot?,
-        val providerReachable: Boolean,
-        val malformed: Boolean
-    )
-
-    private data class AppBootProbe(
-        val snapshot: TclProtectionProtocol.AppBootPolicySnapshot?,
+    private data class PolicyProbe<T>(
+        val snapshot: T?,
         val providerReachable: Boolean,
         val malformed: Boolean
     )
